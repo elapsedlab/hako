@@ -5,9 +5,10 @@ const enc = encodeURIComponent;
 let cwd = "";
 let entries = [];
 let uploading = false;
+let dragged = null; // path of the row being dragged
 
 const errors = {
-  403: "沒有權限", 404: "找不到檔案或資料夾", 409: "同名的項目已存在",
+  400: "內容不正確", 403: "沒有權限", 404: "找不到檔案或資料夾", 409: "同名的項目已存在",
   429: "嘗試次數過多，請稍後再試",
 };
 
@@ -24,7 +25,8 @@ const hashFor = (path) => "#/" + path.split("/").map(enc).join("/");
 function showLogin() {
   $("app").hidden = true;
   $("login").hidden = false;
-  $("password").focus();
+  $("accounts").close();
+  $($("user").value ? "password" : "user").focus();
 }
 
 function check(code) {
@@ -36,10 +38,10 @@ function check(code) {
   throw new Error(errors[code] || "操作失敗（" + code + "）");
 }
 
-async function api(method, url) {
+async function api(method, url, body) {
   let res;
   try {
-    res = await fetch("api/" + url, { method });
+    res = await fetch("api/" + url, { method, body: body && JSON.stringify(body) });
   } catch {
     throw new Error("無法連線到伺服器");
   }
@@ -77,14 +79,64 @@ async function load() {
   if (path !== cwd) return; // the user has moved on
   entries = data.entries.sort((a, b) =>
     b.dir - a.dir || a.name.localeCompare(b.name, undefined, { numeric: true }));
+  $("manage").hidden = !data.admin;
+  $("logout").title = "目前帳號：" + data.user;
   render(data.readOnly);
 }
 
+async function loadStorage() {
+  let s;
+  try {
+    s = await (await api("GET", "storage")).json();
+  } catch {
+    $("storage").hidden = true;
+    return;
+  }
+  let text = "這裡有 " + s.files.toLocaleString() + " 個檔案、" + s.folders.toLocaleString() +
+    " 個資料夾，共 " + formatSize(s.filesSize) + "。";
+  $("disk").hidden = !s.diskTotal;
+  if (s.diskTotal) {
+    const used = s.diskTotal - s.diskFree;
+    $("disk").value = used / s.diskTotal;
+    text += "磁碟已用 " + formatSize(used) + "，剩餘 " + formatSize(s.diskFree) +
+      "（共 " + formatSize(s.diskTotal) + "）。";
+  }
+  $("storage-text").textContent = text;
+  $("storage").hidden = false;
+}
+
+// Lets a folder row or a breadcrumb receive a dragged row.
+function dropTarget(node, dir) {
+  const allowed = () => dragged !== null && dragged !== dir && !dir.startsWith(dragged + "/") &&
+    dragged.split("/").slice(0, -1).join("/") !== dir;
+  node.addEventListener("dragover", (e) => {
+    if (!allowed()) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = "move";
+    node.classList.add("target");
+  });
+  node.addEventListener("dragleave", (e) => {
+    if (!node.contains(e.relatedTarget)) node.classList.remove("target");
+  });
+  node.addEventListener("drop", (e) => {
+    node.classList.remove("target");
+    if (!allowed()) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const name = dragged.split("/").pop();
+    act("POST", "move?from=" + enc(dragged) + "&to=" + enc(join(dir, name)),
+      "已將 " + name + " 移到 " + (dir || "最上層"));
+    dragged = null; // the row is replaced before its dragend can be relied on
+  });
+  return node;
+}
+
 function render(readOnly) {
-  const crumbs = [el("a", { href: "#/", textContent: "hako" })];
+  const crumbs = [dropTarget(el("a", { href: "#/", textContent: "hako" }), "")];
   const parts = cwd ? cwd.split("/") : [];
   parts.forEach((part, i) => {
-    crumbs.push(" / ", el("a", { href: hashFor(parts.slice(0, i + 1).join("/")), textContent: part }));
+    const path = parts.slice(0, i + 1).join("/");
+    crumbs.push(" / ", dropTarget(el("a", { href: hashFor(path), textContent: part }), path));
   });
   $("crumbs").replaceChildren(...crumbs);
   document.querySelectorAll(".write").forEach((b) => { b.hidden = readOnly; });
@@ -102,11 +154,20 @@ function render(readOnly) {
         el("button", { textContent: "改名", onclick: () => rename(path) }),
         el("button", { textContent: "刪除", onclick: () => remove(path, e) }));
     }
-    return el("tr", {},
+    // The link would otherwise be dragged on its own, as a URL.
+    link.draggable = false;
+    const row = el("tr", { draggable: !readOnly },
       el("td", { className: e.dir ? "dir" : "" }, link),
       el("td", { className: "size", textContent: e.dir ? "" : formatSize(e.size) }),
       el("td", { className: "time", textContent: e.mtime ? new Date(e.mtime).toLocaleString() : "" }),
       ops);
+    row.ondragstart = (ev) => {
+      dragged = path;
+      ev.dataTransfer.setData("text/plain", e.name);
+      ev.dataTransfer.effectAllowed = "move";
+    };
+    row.ondragend = () => { dragged = null; };
+    return e.dir ? dropTarget(row, path) : row;
   }));
   $("empty").hidden = entries.length > 0;
 }
@@ -120,7 +181,13 @@ async function act(method, url, done) {
   } catch (e) {
     status(e.message);
   }
-  if (!$("app").hidden) await load();
+  await refresh();
+}
+
+async function refresh() {
+  if ($("app").hidden) return;
+  await load();
+  loadStorage();
 }
 
 function mkdir() {
@@ -177,9 +244,115 @@ async function upload(files) {
   } finally {
     uploading = false;
   }
-  if (!$("app").hidden) await load();
+  await refresh();
   status("已上傳 " + ok + " 個檔案" + (failed.length ? "；失敗：" + failed.join("、") : ""));
 }
+
+// --- accounts ---
+
+const accountStatus = (text) => { $("account-status").textContent = text; };
+
+async function loadAccounts() {
+  const list = await (await api("GET", "accounts")).json();
+  const items = list.map((a) => el("li", {},
+    el("span", {}, a.name, el("small", {
+      textContent: (a.service ? "服務帳號" : "一般帳號") + "・" + (a.readOnly ? "唯讀" : "可寫") +
+        "・" + (a.home === "." ? "全部資料夾" : a.home),
+    })),
+    el("span", { className: "ops" },
+      el("button", {
+        textContent: a.readOnly ? "改為可寫" : "改為唯讀",
+        onclick: () => account("PATCH", "accounts?name=" + enc(a.name), { readOnly: !a.readOnly }, "已更新 " + a.name),
+      }),
+      el("button", { textContent: a.service ? "重發 token" : "重設密碼", onclick: () => reset(a) }),
+      el("button", {
+        textContent: "刪除",
+        onclick: () => {
+          if (confirm("要刪除帳號 " + a.name + " 嗎？它會立即失效，檔案會保留。")) {
+            account("DELETE", "accounts?name=" + enc(a.name), undefined, "已刪除 " + a.name);
+          }
+        },
+      }))));
+  $("account-list").replaceChildren(el("li", {},
+    el("span", {}, "admin", el("small", { textContent: "管理員・密碼由 HAKO_PASSWORD 設定" }))), ...items);
+}
+
+// Runs one change, then shows the new list. Resolves to the response or null.
+async function account(method, url, body, done) {
+  $("token-box").hidden = true;
+  accountStatus("");
+  try {
+    const res = await api(method, url, body);
+    await loadAccounts();
+    accountStatus(done);
+    return res;
+  } catch (e) {
+    accountStatus(e.message);
+    return null;
+  }
+}
+
+function showToken(name, token) {
+  $("token-name").textContent = name;
+  $("token-text").value = JSON.stringify({
+    mcpServers: {
+      hako: { url: new URL("mcp", location.href.split("#")[0]).href, headers: { Authorization: "Bearer " + token } },
+    },
+  }, null, 2);
+  $("token-box").hidden = false;
+  $("token-text").focus();
+  $("token-text").select();
+}
+
+async function reset(a) {
+  let password;
+  if (a.service) {
+    if (!confirm("要重發 " + a.name + " 的 token 嗎？舊的會立即失效。")) return;
+  } else {
+    password = prompt(a.name + " 的新密碼（至少 8 個字元）");
+    if (!password) return;
+  }
+  const res = await account("POST", "accounts/reset?name=" + enc(a.name), { password },
+    a.service ? "已重發 token" : "已重設密碼，" + a.name + " 需要重新登入");
+  if (res && a.service) showToken(a.name, (await res.json()).token);
+}
+
+const isService = () => $("account-form").elements.kind.value === "service";
+
+$("account-form").onchange = (e) => {
+  if (e.target.name !== "kind") return;
+  $("new-password-row").hidden = isService();
+  $("new-password").disabled = isService();
+  $("new-readonly").checked = isService();
+};
+
+$("account-form").onsubmit = async (e) => {
+  e.preventDefault();
+  const name = $("new-name").value;
+  const service = isService();
+  const res = await account("POST", "accounts", {
+    name, service, home: $("new-home").value, readOnly: $("new-readonly").checked,
+    password: service ? "" : $("new-password").value,
+  }, "已新增 " + name);
+  if (!res) return;
+  const { token } = await res.json();
+  $("account-form").reset();
+  $("new-password-row").hidden = $("new-password").disabled = false;
+  if (token) showToken(name, token);
+};
+
+$("manage").onclick = async () => {
+  $("token-box").hidden = true;
+  accountStatus("");
+  $("accounts").showModal();
+  try {
+    await loadAccounts();
+  } catch (e) {
+    accountStatus(e.message);
+  }
+};
+$("accounts-close").onclick = () => $("accounts").close();
+$("accounts").onclose = () => { $("token-text").value = ""; refresh(); };
 
 // --- events ---
 
@@ -188,8 +361,11 @@ $("login").onsubmit = async (ev) => {
   const message = $("login-error");
   message.textContent = "";
   try {
-    const res = await fetch("api/login", { method: "POST", body: $("password").value });
-    if (res.status === 401) throw new Error("密碼錯誤");
+    const res = await fetch("api/login", {
+      method: "POST",
+      body: JSON.stringify({ user: $("user").value.trim(), password: $("password").value }),
+    });
+    if (res.status === 401) throw new Error("帳號或密碼錯誤");
     check(res.status);
   } catch (e) {
     message.textContent = e instanceof TypeError ? "無法連線到伺服器" : e.message;
@@ -215,9 +391,15 @@ $("picker").onchange = () => {
   if (files.length) upload(files);
 };
 
-addEventListener("dragover", (e) => { e.preventDefault(); $("app").classList.add("drop"); });
+const hasFiles = (e) => dragged === null && e.dataTransfer.types.includes("Files");
+addEventListener("dragover", (e) => {
+  if (!hasFiles(e)) return;
+  e.preventDefault();
+  if (!$("upload").hidden) $("app").classList.add("drop");
+});
 addEventListener("dragleave", (e) => { if (!e.relatedTarget) $("app").classList.remove("drop"); });
 addEventListener("drop", (e) => {
+  if (!hasFiles(e)) return;
   e.preventDefault();
   $("app").classList.remove("drop");
   if ($("app").hidden || $("upload").hidden) return;
@@ -233,6 +415,6 @@ function start() {
   $("login").hidden = true;
   $("app").hidden = false;
   status("");
-  load();
+  refresh();
 }
 start();

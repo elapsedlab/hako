@@ -31,7 +31,7 @@ a:hover { text-decoration: underline; }
 header { display: flex; flex-wrap: wrap; gap: .75rem; align-items: center; justify-content: space-between; }
 #crumbs { font-size: 1.1rem; overflow-wrap: anywhere; }
 #crumbs a:first-child { font-weight: 700; color: var(--accent); }
-.actions { display: flex; gap: .5rem; }
+.actions { display: flex; flex-wrap: wrap; gap: .5rem; }
 #status { margin: .5rem 0; min-height: 1.5em; color: var(--muted); overflow-wrap: anywhere; }
 table { width: 100%; border-collapse: collapse; }
 th { text-align: left; font-weight: 500; font-size: .85rem; color: var(--muted); }
@@ -45,6 +45,25 @@ td.dir a { font-weight: 600; }
 .ops a, .ops button { display: inline-block; padding: .2rem .45rem; border: 0; font-size: .9rem; color: var(--muted); }
 .ops a:hover, .ops button:hover { color: var(--accent); }
 #empty { text-align: center; color: var(--muted); padding: 2rem; }
+
+tr.target, #crumbs a.target { background: var(--hover); outline: 2px solid var(--accent); outline-offset: -2px; }
+tr[draggable="true"] { cursor: grab; }
+#storage { margin-top: 1.5rem; color: var(--muted); font-size: .9rem; }
+#storage p { margin: .2rem 0; }
+meter { width: 100%; height: .6rem; }
+
+dialog { width: min(36rem, calc(100vw - 2rem)); padding: 1.25rem; border: 1px solid var(--line); border-radius: 10px; background: var(--bg); color: var(--fg); }
+dialog::backdrop { background: rgb(0 0 0 / .45); }
+dialog h2, dialog h3 { margin: 0 0 .5rem; }
+dialog h3 { font-size: 1rem; }
+dialog input:not([type=radio], [type=checkbox]), textarea { width: 100%; padding: .45rem; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--fg); }
+textarea { font: .85rem/1.4 ui-monospace, monospace; }
+#account-list { list-style: none; margin: 0 0 1rem; padding: 0; }
+#account-list li { display: flex; flex-wrap: wrap; gap: .25rem .75rem; align-items: center; justify-content: space-between; padding: .5rem 0; border-bottom: 1px solid var(--line); }
+#account-list small { display: block; color: var(--muted); overflow-wrap: anywhere; }
+#account-form { display: grid; gap: .45rem; }
+#account-form button { justify-self: start; }
+#account-status { min-height: 1.5em; margin: .5rem 0; color: var(--accent); }
 
 @media (max-width: 40rem) {
   .time, thead { display: none; }

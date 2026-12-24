@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"io"
 	"net"
 	"net/http"
@@ -33,17 +34,45 @@ func setup(t *testing.T) *client {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := newServer(root, testPassword)
+	acc, err := loadAccounts(filepath.Join(filepath.Dir(dir), "state"), testPassword)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := newServer(root, acc)
 	s.failWait = 0
 	ts := httptest.NewServer(s.handler())
 	t.Cleanup(func() { ts.Close(); root.Close() })
 	c := &client{t: t, s: s, url: ts.URL, dir: dir}
-	res, _ := c.do("POST", "/api/login", testPassword)
+	return c.login(adminName, testPassword)
+}
+
+func TestMain(m *testing.M) {
+	pbkdf2Rounds = 1
+	os.Exit(m.Run())
+}
+
+func creds(user, password string) string {
+	return toJSON(map[string]string{"user": user, "password": password})
+}
+
+// login returns a client for another account on the same server.
+func (c *client) login(user, password string) *client {
+	c.t.Helper()
+	n := &client{t: c.t, s: c.s, url: c.url, dir: c.dir}
+	res, _ := n.do("POST", "/api/login", creds(user, password))
 	if res.StatusCode != 204 || len(res.Cookies()) != 1 {
-		t.Fatalf("login: %d", res.StatusCode)
+		c.t.Fatalf("login as %s: %d", user, res.StatusCode)
 	}
-	c.cookie = res.Cookies()[0]
-	return c
+	n.cookie = res.Cookies()[0]
+	return n
+}
+
+// create makes an account and returns the token, if any.
+func (c *client) create(v accountView) string {
+	c.t.Helper()
+	var out struct{ Token string }
+	json.Unmarshal([]byte(c.want(200, "POST", "/api/accounts", toJSON(v))), &out)
+	return out.Token
 }
 
 func (c *client) do(method, target, body string, headers ...string) (*http.Response, string) {
@@ -93,10 +122,12 @@ func TestAuth(t *testing.T) {
 	c.want(401, "GET", "/api/list", "") // the old cookie is really dead
 
 	c.cookie = nil
-	c.want(401, "POST", "/api/login", "wrong")
+	c.want(401, "POST", "/api/login", creds("admin", "wrong"))
+	c.want(401, "POST", "/api/login", creds("nobody", testPassword))
 	for _, r := range [][2]string{
 		{"GET", "/api/list"}, {"GET", "/api/file?path=a"}, {"PUT", "/api/file?path=a"},
 		{"DELETE", "/api/file?path=a"}, {"POST", "/api/mkdir?path=a"}, {"POST", "/api/move?from=a&to=b"},
+		{"GET", "/api/storage"}, {"GET", "/api/accounts"}, {"POST", "/api/accounts"}, {"POST", "/mcp"},
 	} {
 		c.want(401, r[0], r[1], "")
 	}
@@ -105,7 +136,9 @@ func TestAuth(t *testing.T) {
 func TestExpiredSession(t *testing.T) {
 	c := setup(t)
 	for k := range c.s.sessions {
-		c.s.sessions[k] = time.Now().Add(-time.Second)
+		v := c.s.sessions[k]
+		v.expires = time.Now().Add(-time.Second)
+		c.s.sessions[k] = v
 	}
 	c.want(401, "GET", "/api/list", "")
 }
@@ -115,7 +148,7 @@ func TestLoginThrottle(t *testing.T) {
 	for range cap(c.s.attempts) {
 		c.s.attempts <- struct{}{}
 	}
-	c.want(429, "POST", "/api/login", testPassword)
+	c.want(429, "POST", "/api/login", creds("admin", testPassword))
 	c.want(200, "GET", "/api/list", "") // existing sessions keep working
 }
 
