@@ -108,10 +108,10 @@ func TestStorage(t *testing.T) {
 		json.Unmarshal([]byte(c.want(200, "GET", "/api/storage", "")), &u)
 		return
 	}
-	if u := get(c); u.Used != 8 || u.Files != 2 || u.Dirs != 2 || u.Total == 0 || u.Free > u.Total {
+	if u := get(c); u.Size != 8 || u.Files != 2 || u.Dirs != 2 || u.Total == 0 || u.Used+u.Free > u.Total {
 		t.Fatalf("got %+v", u)
 	}
-	if u := get(c.login("amy", "amy-password")); u.Used != 3 || u.Files != 1 || u.Dirs != 1 {
+	if u := get(c.login("amy", "amy-password")); u.Size != 3 || u.Files != 1 || u.Dirs != 1 {
 		t.Fatalf("got %+v", u)
 	}
 }

@@ -4,6 +4,4 @@ package main
 
 import "errors"
 
-func diskSpace(string) (total, free uint64, err error) {
-	return 0, 0, errors.ErrUnsupported
-}
+func diskSpace(string) (disk, error) { return disk{}, errors.ErrUnsupported }

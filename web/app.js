@@ -2,10 +2,20 @@
 
 const $ = (id) => document.getElementById(id);
 const enc = encodeURIComponent;
+const isMac = /Mac|iPhone|iPad/.test(navigator.platform);
+
 let cwd = "";
-let entries = [];
+let entries = [];          // everything in the folder
+let shown = [];            // filtered and sorted
+let selected = new Set();  // names
+let anchor = null;         // where a shift-selection starts
+let cursor = null;         // the item the keyboard is on
+let readOnly = true;
+let disk = null;
+let dragged = null;        // paths being dragged
+let renaming = false;
 let uploading = false;
-let dragged = null; // path of the row being dragged
+let touch = false;
 
 const errors = {
   400: "內容不正確", 403: "沒有權限", 404: "找不到檔案或資料夾", 409: "同名的項目已存在",
@@ -18,9 +28,37 @@ function el(tag, props = {}, ...children) {
   return node;
 }
 
+function icon(id, className = "") {
+  const ns = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(ns, "svg");
+  const use = document.createElementNS(ns, "use");
+  use.setAttribute("href", "#i-" + id);
+  svg.setAttribute("class", className);
+  svg.setAttribute("aria-hidden", "true");
+  svg.append(use);
+  return svg;
+}
+
 const join = (dir, name) => (dir ? dir + "/" + name : name);
-const status = (text) => { $("status").textContent = text; };
+const parent = (path) => path.split("/").slice(0, -1).join("/");
+const base = (path) => path.split("/").pop();
 const hashFor = (path) => "#/" + path.split("/").map(enc).join("/");
+
+let toastTimer;
+function toast(text, stay = false) {
+  clearTimeout(toastTimer);
+  $("toast").textContent = text;
+  $("toast").hidden = !text;
+  if (!stay) toastTimer = setTimeout(() => { $("toast").hidden = true; }, 5000);
+}
+
+// Settings are a convenience; storage may be unavailable.
+function recall(key, fallback) {
+  try { return localStorage.getItem("hako-" + key) ?? fallback; } catch { return fallback; }
+}
+function remember(key, value) {
+  try { localStorage.setItem("hako-" + key, value); } catch { /* not kept */ }
+}
 
 function showLogin() {
   $("app").hidden = true;
@@ -50,14 +88,53 @@ async function api(method, url, body) {
   return res;
 }
 
-// --- listing ---
+const list = async (path) => (await api("GET", "list?path=" + enc(path))).json();
 
+// --- descriptions ---
+
+// Decimal units, as disks are sold and as Finder shows them.
 function formatSize(n) {
-  const units = ["B", "KB", "MB", "GB", "TB"];
+  const units = ["B", "KB", "MB", "GB", "TB", "PB"];
   let i = 0;
-  while (n >= 1024 && i < units.length - 1) { n /= 1024; i++; }
-  return (i && n < 10 ? n.toFixed(1) : Math.round(n)) + " " + units[i];
+  while (n >= 999.5 && i < units.length - 1) { n /= 1000; i++; }
+  return (i && n < 9.95 ? n.toFixed(1) : Math.round(n)) + " " + units[i];
 }
+
+const timeFormat = new Intl.DateTimeFormat("zh-TW", { hour: "2-digit", minute: "2-digit", hour12: false });
+const dateFormat = new Intl.DateTimeFormat("zh-TW", { year: "numeric", month: "numeric", day: "numeric" });
+function formatTime(ms) {
+  if (!ms) return "";
+  const date = new Date(ms);
+  const day = new Date();
+  let label = dateFormat.format(date);
+  if (date.toDateString() === day.toDateString()) label = "今天";
+  day.setDate(day.getDate() - 1);
+  if (date.toDateString() === day.toDateString()) label = "昨天";
+  return label + " " + timeFormat.format(date);
+}
+
+const kinds = [
+  ["image", "圖片", "jpg jpeg png gif webp avif heic svg bmp tif tiff psd"],
+  ["video", "影片", "mp4 webm mov mkv avi m4v"],
+  ["audio", "音訊", "mp3 m4a ogg wav flac aac"],
+  ["pdf", "PDF", "pdf"],
+  ["doc", "文件", "txt md rtf doc docx odt pages log"],
+  ["sheet", "試算表", "csv tsv xls xlsx ods numbers"],
+  ["slides", "簡報", "ppt pptx odp key"],
+  ["archive", "壓縮檔", "zip rar 7z tar gz tgz xz bz2 zst"],
+  ["code", "程式碼", "js ts go py sh css html json yaml yml toml ini conf xml c h cpp rs java rb php sql"],
+];
+const kindOf = new Map(kinds.flatMap(([id, label, exts]) => exts.split(" ").map((x) => [x, { id, label }])));
+const extension = (name) => (name.lastIndexOf(".") > 0 ? name.slice(name.lastIndexOf(".") + 1).toLowerCase() : "");
+function kind(e) {
+  if (e.dir) return { id: "folder", label: "資料夾" };
+  const ext = extension(e.name);
+  return kindOf.get(ext) || { id: "other", label: ext && ext.length <= 5 ? ext.toUpperCase() + " 檔案" : "檔案" };
+}
+// What the server shows in the browser instead of sending as a download.
+const viewable = /\.(jpe?g|png|gif|webp|avif|mp4|webm|mp3|m4a|ogg|wav|flac|pdf|txt|md|log|csv|json|ya?ml|toml|ini|conf|go|py|js|ts|css|sh)$/i;
+
+// --- loading ---
 
 async function load() {
   let path;
@@ -66,23 +143,32 @@ async function load() {
   } catch {
     path = "";
   }
+  if (path !== cwd) {
+    selected.clear();
+    anchor = cursor = null;
+    $("filter").value = "";
+    $("files").scrollTop = 0;
+  }
   cwd = path;
   let data;
+  let top;
   try {
-    data = await (await api("GET", "list?path=" + enc(path))).json();
+    [data, top] = await Promise.all([list(path), path ? list("") : null]);
   } catch (e) {
-    if (path !== cwd) return;
+    if (path !== cwd || !$("login").hidden) return;
     entries = [];
-    render(true);
-    status(e.message);
+    render();
+    toast(e.message);
     return;
   }
   if (path !== cwd) return; // the user has moved on
-  entries = data.entries.sort((a, b) =>
-    b.dir - a.dir || a.name.localeCompare(b.name, undefined, { numeric: true }));
-  $("manage").hidden = $("open-backup").hidden = !data.admin;
-  $("logout").title = "目前帳號：" + data.user;
-  render(data.readOnly);
+  entries = data.entries;
+  readOnly = data.readOnly;
+  $("admin").hidden = !data.admin;
+  $("who").textContent = data.user;
+  document.querySelectorAll(".write").forEach((b) => { b.hidden = readOnly; });
+  renderPlaces((top || data).entries);
+  render();
 }
 
 async function loadStorage() {
@@ -93,96 +179,18 @@ async function loadStorage() {
     $("storage").hidden = true;
     return;
   }
-  let text = "這裡有 " + s.files.toLocaleString() + " 個檔案、" + s.folders.toLocaleString() +
-    " 個資料夾，共 " + formatSize(s.filesSize) + "。";
-  $("disk").hidden = !s.diskTotal;
-  if (s.diskTotal) {
-    const used = s.diskTotal - s.diskFree;
-    $("disk").value = used / s.diskTotal;
-    text += "磁碟已用 " + formatSize(used) + "，剩餘 " + formatSize(s.diskFree) +
-      "（共 " + formatSize(s.diskTotal) + "）。";
+  disk = s.diskTotal ? s : null;
+  $("disk").hidden = $("disk-text").hidden = !disk;
+  if (disk) {
+    const percent = Math.round(s.diskUsed / (s.diskUsed + s.diskFree) * 100);
+    $("disk-fill").style.width = percent + "%";
+    $("disk").setAttribute("aria-valuenow", percent);
+    $("disk").classList.toggle("full", percent >= 90);
+    $("disk-text").textContent = "磁碟剩餘 " + formatSize(s.diskFree) + "，共 " + formatSize(s.diskTotal);
   }
-  $("storage-text").textContent = text;
+  $("files-text").textContent = "hako 使用 " + formatSize(s.filesSize) + "，" + s.files.toLocaleString() + " 個檔案";
   $("storage").hidden = false;
-}
-
-// Lets a folder row or a breadcrumb receive a dragged row.
-function dropTarget(node, dir) {
-  const allowed = () => dragged !== null && dragged !== dir && !dir.startsWith(dragged + "/") &&
-    dragged.split("/").slice(0, -1).join("/") !== dir;
-  node.addEventListener("dragover", (e) => {
-    if (!allowed()) return;
-    e.preventDefault();
-    e.dataTransfer.dropEffect = "move";
-    node.classList.add("target");
-  });
-  node.addEventListener("dragleave", (e) => {
-    if (!node.contains(e.relatedTarget)) node.classList.remove("target");
-  });
-  node.addEventListener("drop", (e) => {
-    node.classList.remove("target");
-    if (!allowed()) return;
-    e.preventDefault();
-    e.stopPropagation();
-    const name = dragged.split("/").pop();
-    act("POST", "move?from=" + enc(dragged) + "&to=" + enc(join(dir, name)),
-      "已將 " + name + " 移到 " + (dir || "最上層"));
-    dragged = null; // the row is replaced before its dragend can be relied on
-  });
-  return node;
-}
-
-function render(readOnly) {
-  const crumbs = [dropTarget(el("a", { href: "#/", textContent: "hako" }), "")];
-  const parts = cwd ? cwd.split("/") : [];
-  parts.forEach((part, i) => {
-    const path = parts.slice(0, i + 1).join("/");
-    crumbs.push(" / ", dropTarget(el("a", { href: hashFor(path), textContent: part }), path));
-  });
-  $("crumbs").replaceChildren(...crumbs);
-  document.querySelectorAll(".write").forEach((b) => { b.hidden = readOnly; });
-
-  $("rows").replaceChildren(...entries.map((e) => {
-    const path = join(cwd, e.name);
-    const file = "api/file?path=" + enc(path);
-    const link = e.dir
-      ? el("a", { href: hashFor(path), textContent: e.name + "/" })
-      : el("a", { href: file, target: "_blank", rel: "noopener", textContent: e.name });
-    const ops = el("td", { className: "ops" });
-    if (!e.dir) ops.append(el("a", { href: file + "&dl=1", textContent: "下載" }));
-    if (!readOnly) {
-      ops.append(
-        el("button", { textContent: "改名", onclick: () => rename(path) }),
-        el("button", { textContent: "刪除", onclick: () => remove(path, e) }));
-    }
-    // The link would otherwise be dragged on its own, as a URL.
-    link.draggable = false;
-    const row = el("tr", { draggable: !readOnly },
-      el("td", { className: e.dir ? "dir" : "" }, link),
-      el("td", { className: "size", textContent: e.dir ? "" : formatSize(e.size) }),
-      el("td", { className: "time", textContent: e.mtime ? new Date(e.mtime).toLocaleString() : "" }),
-      ops);
-    row.ondragstart = (ev) => {
-      dragged = path;
-      ev.dataTransfer.setData("text/plain", e.name);
-      ev.dataTransfer.effectAllowed = "move";
-    };
-    row.ondragend = () => { dragged = null; };
-    return e.dir ? dropTarget(row, path) : row;
-  }));
-  $("empty").hidden = entries.length > 0;
-}
-
-// --- actions ---
-
-async function act(method, url, done) {
-  try {
-    await api(method, url);
-    status(done);
-  } catch (e) {
-    status(e.message);
-  }
-  await refresh();
+  renderCount();
 }
 
 async function refresh() {
@@ -191,21 +199,265 @@ async function refresh() {
   loadStorage();
 }
 
-function mkdir() {
-  const name = prompt("資料夾名稱");
-  if (name) act("POST", "mkdir?path=" + enc(join(cwd, name)), "已新增 " + name);
+// --- drawing ---
+
+let sort = recall("sort", "name");
+let descending = recall("descending", "") === "1";
+let view = recall("view", "icons");
+
+function arrange() {
+  const text = $("filter").value.trim().toLowerCase();
+  const byName = (a, b) => a.name.localeCompare(b.name, "zh-TW", { numeric: true });
+  const compare = {
+    name: byName,
+    mtime: (a, b) => a.mtime - b.mtime || byName(a, b),
+    size: (a, b) => a.size - b.size || byName(a, b),
+    kind: (a, b) => kind(a).label.localeCompare(kind(b).label, "zh-TW") || byName(a, b),
+  }[sort] || byName;
+  shown = entries.filter((e) => e.name.toLowerCase().includes(text))
+    .sort((a, b) => b.dir - a.dir || (descending ? -compare(a, b) : compare(a, b)));
 }
 
-function rename(path) {
-  const to = prompt("新的路徑（修改資料夾部分即可移動）", path);
-  if (to && to !== path) act("POST", "move?from=" + enc(path) + "&to=" + enc(to), "已改為 " + to);
+function renderPlaces(top) {
+  const current = cwd.split("/")[0];
+  const place = (name, path) => {
+    const a = el("a", { className: "place" + (path === current ? " current" : ""), href: hashFor(path), draggable: false },
+      icon("folder"), el("span", { textContent: name }));
+    return dropTarget(a, path);
+  };
+  $("places").replaceChildren(place("所有檔案", ""),
+    ...top.filter((e) => e.dir).sort((a, b) => a.name.localeCompare(b.name, "zh-TW", { numeric: true }))
+      .map((e) => place(e.name, e.name)));
 }
 
-function remove(path, e) {
-  const what = e.dir ? "資料夾「" + e.name + "」和裡面的所有內容" : "「" + e.name + "」";
-  if (confirm("要永久刪除" + what + "嗎？無法復原。")) {
-    act("DELETE", "file?path=" + enc(path), "已刪除 " + e.name);
+function render() {
+  if (renaming) return; // drawn again when it ends
+  arrange();
+  const names = new Set(shown.map((e) => e.name));
+  selected = new Set([...selected].filter((n) => names.has(n)));
+  $("app").classList.toggle("icons", view === "icons");
+  $("app").classList.toggle("list", view !== "icons");
+  $("view-icons").setAttribute("aria-pressed", view === "icons");
+  $("view-list").setAttribute("aria-pressed", view !== "icons");
+  document.querySelectorAll("#columns button").forEach((b) => {
+    if (b.dataset.sort === sort) b.setAttribute("aria-sort", descending ? "descending" : "ascending");
+    else b.removeAttribute("aria-sort");
+  });
+
+  $("title").textContent = cwd ? base(cwd) : "所有檔案";
+  document.title = (cwd ? base(cwd) + " - " : "") + "hako";
+  const parts = cwd ? cwd.split("/") : [];
+  const crumbs = [dropTarget(el("a", { href: "#/", textContent: "所有檔案", draggable: false }), "")];
+  parts.forEach((part, i) => {
+    const path = parts.slice(0, i + 1).join("/");
+    crumbs.push("›", dropTarget(el("a", { href: hashFor(path), textContent: part, draggable: false }), path));
+  });
+  $("crumbs").replaceChildren(...crumbs);
+
+  $("files").replaceChildren(...shown.map(renderItem));
+  if (!shown.length) {
+    $("files").append(el("p", {
+      className: "empty",
+      textContent: entries.length ? "沒有符合的名稱" : readOnly ? "這個資料夾是空的" : "這個資料夾是空的，把檔案拖進來就能上傳",
+    }));
   }
+  renderSelection();
+}
+
+function renderItem(e, i) {
+  const k = kind(e);
+  const ext = extension(e.name);
+  const picture = el("span", { className: "icon " + k.id }, icon(e.dir ? "folder" : "file"));
+  if (!e.dir && ext && ext.length <= 5) picture.append(el("span", { className: "ext", textContent: ext.toUpperCase() }));
+  const more = el("button", { className: "item-more", tabIndex: -1 }, icon("more", "line"));
+  more.setAttribute("aria-label", e.name + " 的動作");
+  const node = el("div", { className: "item", id: "item-" + i, draggable: !readOnly, title: e.name },
+    el("span", { className: "main" }, picture, el("span", { className: "name", textContent: e.name })),
+    el("span", { className: "meta mtime", textContent: formatTime(e.mtime) }),
+    el("span", { className: "meta size", textContent: e.dir ? "–" : formatSize(e.size) }),
+    el("span", { className: "meta kind", textContent: k.label }),
+    more);
+  node.setAttribute("role", "option");
+  node.dataset.name = e.name;
+  return e.dir ? dropTarget(node, join(cwd, e.name)) : node;
+}
+
+function renderSelection() {
+  let active = "";
+  for (const node of $("files").querySelectorAll(".item")) {
+    const on = selected.has(node.dataset.name);
+    node.classList.toggle("selected", on);
+    node.setAttribute("aria-selected", on);
+    if (node.dataset.name === cursor) active = node.id;
+  }
+  $("files").setAttribute("aria-activedescendant", active);
+  renderCount();
+}
+
+function renderCount() {
+  let text = shown.length.toLocaleString() + " 個項目";
+  if (selected.size) {
+    const size = chosen().reduce((sum, e) => sum + e.size, 0);
+    text = "已選 " + selected.size.toLocaleString() + " 個，共 " + shown.length.toLocaleString() + " 個" +
+      (size ? "（" + formatSize(size) + "）" : "");
+  }
+  $("count").textContent = text + (disk ? "，剩餘 " + formatSize(disk.diskFree) : "");
+}
+
+// --- selection ---
+
+const chosen = () => shown.filter((e) => selected.has(e.name));
+const itemNode = (name) => [...$("files").querySelectorAll(".item")].find((n) => n.dataset.name === name);
+
+function select(name, { toggle = false, range = false } = {}) {
+  if (range && anchor !== null) {
+    const [a, b] = [anchor, name].map((n) => shown.findIndex((e) => e.name === n));
+    selected = new Set(shown.slice(Math.min(a, b), Math.max(a, b) + 1).map((e) => e.name));
+  } else if (toggle) {
+    if (!selected.delete(name)) selected.add(name);
+    anchor = name;
+  } else {
+    selected = new Set([name]);
+    anchor = name;
+  }
+  cursor = name;
+  renderSelection();
+}
+
+function clearSelection() {
+  selected.clear();
+  anchor = cursor = null;
+  renderSelection();
+}
+
+function moveCursor(step, range) {
+  if (!shown.length) return;
+  const i = shown.findIndex((e) => e.name === cursor);
+  const next = i < 0 ? 0 : i + step;
+  if (next < 0 || next >= shown.length) return;
+  select(shown[next].name, { range });
+  itemNode(cursor).scrollIntoView({ block: "nearest" });
+}
+
+// --- actions ---
+
+const urlOf = (e) => "api/file?path=" + enc(join(cwd, e.name));
+
+function open(e) {
+  if (e.dir) {
+    location.hash = hashFor(join(cwd, e.name));
+  } else if (viewable.test(e.name)) {
+    el("a", { href: urlOf(e), target: "_blank", rel: "noopener" }).click();
+  } else {
+    download([e]);
+  }
+}
+
+async function download(files) {
+  for (const e of files) {
+    el("a", { href: urlOf(e) + "&dl=1", download: e.name }).click();
+    await new Promise((r) => setTimeout(r, 300)); // browsers drop downloads started together
+  }
+}
+
+// Runs one request per item and reports what failed.
+async function each(items, request, done) {
+  const failed = [];
+  for (const item of items) {
+    try {
+      await api(...request(item));
+    } catch (e) {
+      failed.push(base(item) + "（" + e.message + "）");
+      if ($("app").hidden) return;
+    }
+  }
+  await refresh();
+  const ok = items.length - failed.length;
+  toast([ok ? done(ok) : "", failed.length ? "失敗：" + failed.join("、") : ""].filter(Boolean).join("；"));
+}
+
+function moveTo(paths, dir) {
+  return each(paths, (p) => ["POST", "move?from=" + enc(p) + "&to=" + enc(join(dir, base(p)))],
+    (n) => "已將 " + (n === 1 && paths.length === 1 ? base(paths[0]) : n + " 個項目") + " 移到 " + (dir ? base(dir) : "所有檔案"));
+}
+
+function askMove() {
+  const paths = chosen().map((e) => join(cwd, e.name));
+  const dir = prompt("移到哪個資料夾？輸入完整路徑，例如 文件/2026；留空代表最上層", cwd);
+  if (dir !== null) moveTo(paths, dir.split("/").filter(Boolean).join("/"));
+}
+
+function remove() {
+  const items = chosen();
+  if (!items.length || readOnly) return;
+  const what = items.length > 1 ? "這 " + items.length + " 個項目" : "「" + items[0].name + "」";
+  if (!confirm("要永久刪除" + what + (items.some((e) => e.dir) ? "，以及資料夾裡的所有內容" : "") + "嗎？無法復原。")) return;
+  each(items.map((e) => join(cwd, e.name)), (p) => ["DELETE", "file?path=" + enc(p)], (n) => "已刪除 " + n + " 個項目");
+}
+
+async function mkdir() {
+  let name = "未命名資料夾";
+  for (let i = 2; entries.some((e) => e.name === name); i++) name = "未命名資料夾 " + i;
+  try {
+    await api("POST", "mkdir?path=" + enc(join(cwd, name)));
+  } catch (e) {
+    return toast(e.message);
+  }
+  $("filter").value = "";
+  await refresh();
+  if (!entries.some((e) => e.name === name)) return;
+  select(name);
+  rename();
+}
+
+// Edits the name in place.
+function rename() {
+  const e = chosen()[0];
+  if (selected.size !== 1 || readOnly || renaming) return;
+  const node = itemNode(e.name);
+  const label = node.querySelector(".name");
+  const input = el("input", { value: e.name, spellcheck: false });
+  input.setAttribute("aria-label", "新名稱");
+  renaming = true;
+  node.draggable = false;
+  label.replaceWith(input);
+  node.scrollIntoView({ block: "nearest" });
+  input.focus();
+  const ext = extension(e.name);
+  input.setSelectionRange(0, e.dir || !ext ? e.name.length : e.name.length - ext.length - 1);
+
+  let ended = false;
+  const end = async (save) => {
+    if (ended) return;
+    ended = true;
+    renaming = false;
+    const name = input.value.trim();
+    let problem = "";
+    if (save && name && name !== e.name) {
+      if (name.includes("/") || name === "." || name === "..") {
+        problem = "名稱不能包含 /，也不能是 . 或 ..";
+      } else {
+        try {
+          await api("POST", "move?from=" + enc(join(cwd, e.name)) + "&to=" + enc(join(cwd, name)));
+          selected = new Set([name]);
+          anchor = cursor = name;
+        } catch (err) {
+          problem = err.message;
+        }
+      }
+    }
+    if ($("app").hidden) return;
+    await load();
+    $("files").focus({ preventScroll: true });
+    if (problem) toast(problem);
+  };
+  input.onkeydown = (ev) => {
+    ev.stopPropagation();
+    if (ev.isComposing) return; // Enter picks a candidate while typing Chinese
+    if (ev.key === "Enter") end(true);
+    if (ev.key === "Escape") end(false);
+  };
+  input.onblur = () => end(true);
 }
 
 // XHR because fetch cannot report upload progress.
@@ -220,34 +472,247 @@ function put(url, file, onprogress) {
   });
 }
 
-async function upload(files) {
-  if (uploading) return status("請等目前的上傳完成");
+async function upload(files, dir = cwd) {
+  if (uploading) return toast("請等目前的上傳完成");
   uploading = true;
-  const dir = cwd;
-  const existing = new Set(entries.map((e) => e.name));
   const failed = [];
   let ok = 0;
   try {
+    const existing = new Set((await list(dir)).entries.map((e) => e.name));
     for (const [i, file] of files.entries()) {
       const replace = existing.has(file.name);
       if (replace && !confirm("「" + file.name + "」已存在，要覆蓋嗎？")) continue;
       const label = "上傳中 " + (i + 1) + "/" + files.length + "：" + file.name + " ";
-      status(label);
+      toast(label, true);
       try {
         const url = "api/file?path=" + enc(join(dir, file.name)) + (replace ? "&overwrite=1" : "");
-        check(await put(url, file, (p) => status(label + p + "%")));
+        check(await put(url, file, (p) => toast(label + p + "%", true)));
         ok++;
       } catch (e) {
         failed.push(file.name + "（" + e.message + "）");
         if ($("app").hidden) break;
       }
     }
+  } catch (e) {
+    failed.push(e.message);
   } finally {
     uploading = false;
   }
   await refresh();
-  status("已上傳 " + ok + " 個檔案" + (failed.length ? "；失敗：" + failed.join("、") : ""));
+  toast("已上傳 " + ok + " 個檔案" + (failed.length ? "；失敗：" + failed.join("、") : ""));
 }
+
+// --- menu ---
+
+function showMenu(x, y) {
+  const items = chosen();
+  const one = items.length === 1;
+  const files = items.filter((e) => !e.dir);
+  const rows = [];
+  if (items.length) {
+    if (one) rows.push(["打開", () => open(items[0])]);
+    if (files.length && files.length === items.length) rows.push(["下載", () => download(files)]);
+    if (!readOnly) {
+      rows.push(null);
+      if (one) rows.push(["重新命名", rename]);
+      rows.push(["移動到…", askMove], ["刪除…", remove]);
+    }
+  } else {
+    if (!readOnly) rows.push(["新增資料夾", mkdir], ["上傳檔案…", () => $("picker").click()], null);
+    rows.push(["重新整理", refresh]);
+  }
+  const menu = $("menu");
+  menu.replaceChildren(...rows.filter((r, i) => r || i).map((r) => {
+    if (!r) return el("hr");
+    const b = el("button", { textContent: r[0], onclick: () => { hideMenu(); r[1](); } });
+    b.setAttribute("role", "menuitem");
+    return b;
+  }));
+  menu.hidden = false;
+  menu.style.left = Math.max(4, Math.min(x, innerWidth - menu.offsetWidth - 4)) + "px";
+  menu.style.top = Math.max(4, Math.min(y, innerHeight - menu.offsetHeight - 4)) + "px";
+  menu.querySelector("button").focus({ focusVisible: false });
+}
+
+function hideMenu() {
+  if ($("menu").hidden) return;
+  $("menu").hidden = true;
+  $("files").focus({ preventScroll: true });
+}
+
+$("menu").onkeydown = (e) => {
+  e.stopPropagation();
+  const buttons = [...$("menu").querySelectorAll("button")];
+  const step = { ArrowDown: 1, ArrowUp: -1 }[e.key];
+  if (e.key === "Escape" || e.key === "Tab") {
+    e.preventDefault();
+    hideMenu();
+  } else if (step) {
+    e.preventDefault();
+    buttons.at((buttons.indexOf(document.activeElement) + step) % buttons.length).focus();
+  }
+};
+addEventListener("pointerdown", (e) => {
+  touch = e.pointerType === "touch";
+  if (!$("menu").contains(e.target)) hideMenu();
+}, true);
+addEventListener("blur", hideMenu);
+
+// --- mouse, touch and keyboard ---
+
+const files = $("files");
+const nameAt = (e) => e.target.closest(".item")?.dataset.name;
+const inInput = (e) => e.target.closest("input");
+
+files.onmousedown = (e) => {
+  if (inInput(e) || e.button !== 0 || touch) return;
+  const name = nameAt(e);
+  if (name === undefined) {
+    if (!e.shiftKey && !e.metaKey && !e.ctrlKey) clearSelection();
+  } else if (e.shiftKey || e.metaKey || e.ctrlKey) {
+    select(name, { range: e.shiftKey, toggle: e.metaKey || e.ctrlKey });
+  } else if (!selected.has(name)) {
+    select(name);
+  }
+};
+files.onclick = (e) => {
+  const name = nameAt(e);
+  if (inInput(e) || name === undefined) return;
+  if (e.target.closest(".item-more")) {
+    select(name);
+    const box = e.target.closest(".item-more").getBoundingClientRect();
+    showMenu(box.right, box.bottom);
+  } else if (touch) {
+    open(shown.find((x) => x.name === name));
+  } else if (!e.shiftKey && !e.metaKey && !e.ctrlKey && selected.size > 1) {
+    select(name); // several stay selected until here, so that they can be dragged
+  }
+};
+files.ondblclick = (e) => {
+  const name = nameAt(e);
+  if (name === undefined || inInput(e) || touch) return;
+  open(shown.find((x) => x.name === name));
+};
+files.oncontextmenu = (e) => {
+  if (inInput(e)) return;
+  e.preventDefault();
+  const name = nameAt(e);
+  if (name === undefined) clearSelection();
+  else if (!selected.has(name)) select(name);
+  showMenu(e.clientX, e.clientY);
+};
+
+files.onkeydown = (e) => {
+  if (inInput(e)) return;
+  const command = isMac ? e.metaKey : e.ctrlKey;
+  const columns = view === "icons" ? getComputedStyle(files).gridTemplateColumns.split(" ").length : 1;
+  const one = chosen().length === 1 ? chosen()[0] : null;
+  const key = e.key;
+  if (command && key === "ArrowUp") {
+    if (cwd) location.hash = hashFor(parent(cwd));
+  } else if (command && (key === "ArrowDown" || key.toLowerCase() === "o")) {
+    if (one) open(one);
+  } else if (command && key.toLowerCase() === "a") {
+    selected = new Set(shown.map((x) => x.name));
+    renderSelection();
+  } else if (key === "ArrowDown" || key === "ArrowUp") {
+    moveCursor(key === "ArrowDown" ? columns : -columns, e.shiftKey);
+  } else if ((key === "ArrowLeft" || key === "ArrowRight") && view === "icons" && !command && !e.altKey) {
+    moveCursor(key === "ArrowRight" ? 1 : -1, e.shiftKey);
+  } else if (key === "F2" || (key === "Enter" && isMac)) {
+    rename();
+  } else if (key === "Enter") {
+    if (one) open(one);
+  } else if (key === "Delete" || (command && key === "Backspace")) {
+    remove();
+  } else if (key === "Escape") {
+    clearSelection();
+  } else {
+    return;
+  }
+  e.preventDefault();
+};
+
+// --- drag and drop ---
+
+files.ondragstart = (e) => {
+  const name = nameAt(e);
+  if (name === undefined || readOnly || renaming) return e.preventDefault();
+  if (!selected.has(name)) select(name);
+  dragged = chosen().map((x) => join(cwd, x.name));
+  e.dataTransfer.setData("text/plain", dragged.map(base).join("\n"));
+  e.dataTransfer.effectAllowed = "move";
+  if (dragged.length > 1) {
+    const label = el("div", { id: "toast", textContent: dragged.length + " 個項目" });
+    label.style.bottom = "auto";
+    label.style.top = "-99px";
+    document.body.append(label);
+    e.dataTransfer.setDragImage(label, 0, 0);
+    setTimeout(() => label.remove());
+  }
+  files.querySelectorAll(".selected").forEach((n) => n.classList.add("dragging"));
+};
+files.ondragend = () => {
+  dragged = null;
+  files.querySelectorAll(".dragging").forEach((n) => n.classList.remove("dragging"));
+};
+
+const hasFiles = (e) => dragged === null && !readOnly && e.dataTransfer.types.includes("Files");
+
+function droppedFiles(e) {
+  const items = [...e.dataTransfer.items].filter((i) => i.kind === "file");
+  if (items.some((i) => i.webkitGetAsEntry()?.isDirectory)) {
+    toast("不支援拖曳整個資料夾上傳");
+    return [];
+  }
+  return [...e.dataTransfer.files];
+}
+
+// Lets a folder, a place or a breadcrumb receive items or files to upload.
+function dropTarget(node, dir) {
+  const allowed = (e) => hasFiles(e) || (dragged !== null &&
+    dragged.every((p) => p !== dir && !dir.startsWith(p + "/") && parent(p) !== dir));
+  node.addEventListener("dragover", (e) => {
+    if (!allowed(e)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    e.dataTransfer.dropEffect = dragged ? "move" : "copy";
+    node.classList.add("target");
+    files.classList.remove("drop");
+  });
+  node.addEventListener("dragleave", (e) => {
+    if (!node.contains(e.relatedTarget)) node.classList.remove("target");
+  });
+  node.addEventListener("drop", (e) => {
+    node.classList.remove("target");
+    if (!allowed(e)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (dragged) {
+      moveTo(dragged, dir);
+      dragged = null; // the row is replaced before its dragend can be relied on
+    } else {
+      const dropped = droppedFiles(e);
+      if (dropped.length) upload(dropped, dir);
+    }
+  });
+  return node;
+}
+
+addEventListener("dragover", (e) => {
+  if (dragged !== null || !e.dataTransfer.types.includes("Files")) return;
+  e.preventDefault(); // a missed drop must not leave the page
+  if (hasFiles(e) && !$("app").hidden) files.classList.add("drop");
+});
+addEventListener("dragleave", (e) => { if (!e.relatedTarget) files.classList.remove("drop"); });
+addEventListener("drop", (e) => {
+  files.classList.remove("drop");
+  if (dragged !== null || !e.dataTransfer.types.includes("Files")) return;
+  e.preventDefault();
+  if (!hasFiles(e) || $("app").hidden) return;
+  const dropped = droppedFiles(e);
+  if (dropped.length) upload(dropped);
+});
 
 // --- accounts ---
 
@@ -260,7 +725,7 @@ async function loadAccounts() {
       textContent: (a.service ? "服務帳號" : "一般帳號") + "・" + (a.readOnly ? "唯讀" : "可寫") +
         "・" + (a.home === "." ? "全部資料夾" : a.home),
     })),
-    el("span", { className: "ops" },
+    el("span", {},
       el("button", {
         textContent: a.readOnly ? "改為可寫" : "改為唯讀",
         onclick: () => account("PATCH", "accounts?name=" + enc(a.name), { readOnly: !a.readOnly }, "已更新 " + a.name),
@@ -295,15 +760,24 @@ async function account(method, url, body, done) {
 
 function showToken(name, token) {
   $("token-name").textContent = name;
-  $("token-text").value = JSON.stringify({
-    mcpServers: {
-      hako: { url: new URL("mcp", location.href.split("#")[0]).href, headers: { Authorization: "Bearer " + token } },
-    },
-  }, null, 2);
+  $("token-url").value = new URL("mcp", location.href.split("#")[0]).href;
+  $("token-text").value = token;
   $("token-box").hidden = false;
-  $("token-text").focus();
-  $("token-text").select();
+  $("token-box").scrollIntoView({ block: "nearest" });
 }
+
+document.querySelectorAll("[data-copy]").forEach((button) => {
+  button.onclick = async () => {
+    const input = $(button.dataset.copy);
+    input.select();
+    try {
+      await navigator.clipboard.writeText(input.value);
+    } catch { // only available over HTTPS and on localhost
+      if (!document.execCommand("copy")) return accountStatus("無法自動複製，請手動複製");
+    }
+    accountStatus("已複製");
+  };
+});
 
 async function reset(a) {
   let password;
@@ -353,7 +827,7 @@ $("manage").onclick = async () => {
   }
 };
 $("accounts-close").onclick = () => $("accounts").close();
-$("accounts").onclose = () => { $("token-text").value = ""; refresh(); };
+$("accounts").onclose = () => { $("token-text").value = ""; $("token-box").hidden = true; refresh(); };
 
 // --- backup ---
 
@@ -376,7 +850,64 @@ $("backup-form").onsubmit = async (e) => {
   backupStatus("已開始備份，請等瀏覽器顯示下載完成。");
 };
 
-// --- events ---
+// --- toolbar ---
+
+function setView(v) {
+  view = v;
+  remember("view", v);
+  render();
+}
+$("view-icons").onclick = () => setView("icons");
+$("view-list").onclick = () => setView("list");
+document.querySelectorAll("#columns button").forEach((b) => {
+  b.onclick = () => {
+    descending = sort === b.dataset.sort ? !descending : b.dataset.sort === "mtime" || b.dataset.sort === "size";
+    sort = b.dataset.sort;
+    remember("sort", sort);
+    remember("descending", descending ? "1" : "");
+    render();
+  };
+});
+$("filter").oninput = render;
+$("filter").onkeydown = (e) => {
+  if (e.key === "ArrowDown") { e.preventDefault(); files.focus(); moveCursor(0); }
+};
+$("mkdir").onclick = mkdir;
+$("upload").onclick = () => $("picker").click();
+$("picker").onchange = () => {
+  const picked = [...$("picker").files];
+  $("picker").value = "";
+  if (picked.length) upload(picked);
+};
+$("more").onclick = () => {
+  const box = $("more").getBoundingClientRect();
+  showMenu(box.left, box.bottom + 4);
+};
+const narrow = matchMedia("(max-width: 46rem)");
+$("toggle-sidebar").onclick = () => $("app").classList.toggle(narrow.matches ? "show-sidebar" : "no-sidebar");
+$("shade").onclick = () => $("app").classList.remove("show-sidebar");
+
+// The browser does not say whether going back stays inside hako, so each
+// history entry is numbered.
+let position = history.state?.position ?? 0;
+let last = position;
+history.replaceState({ position }, "");
+function navigated() {
+  if (history.state?.position === undefined) {
+    last = ++position;
+    history.replaceState({ position }, "");
+  } else {
+    position = history.state.position;
+  }
+  $("back").disabled = position === 0;
+  $("forward").disabled = position >= last;
+  $("app").classList.remove("show-sidebar");
+}
+$("back").onclick = () => history.back();
+$("forward").onclick = () => history.forward();
+addEventListener("hashchange", () => { navigated(); load(); });
+
+// --- session ---
 
 $("login").onsubmit = async (ev) => {
   ev.preventDefault();
@@ -396,47 +927,21 @@ $("login").onsubmit = async (ev) => {
   $("password").value = "";
   start();
 };
-
 $("logout").onclick = async () => {
   try {
     await api("POST", "logout");
     showLogin();
   } catch (e) {
-    status(e.message);
+    toast(e.message);
   }
 };
-$("mkdir").onclick = mkdir;
-$("upload").onclick = () => $("picker").click();
-$("picker").onchange = () => {
-  const files = [...$("picker").files];
-  $("picker").value = "";
-  if (files.length) upload(files);
-};
-
-const hasFiles = (e) => dragged === null && e.dataTransfer.types.includes("Files");
-addEventListener("dragover", (e) => {
-  if (!hasFiles(e)) return;
-  e.preventDefault();
-  if (!$("upload").hidden) $("app").classList.add("drop");
-});
-addEventListener("dragleave", (e) => { if (!e.relatedTarget) $("app").classList.remove("drop"); });
-addEventListener("drop", (e) => {
-  if (!hasFiles(e)) return;
-  e.preventDefault();
-  $("app").classList.remove("drop");
-  if ($("app").hidden || $("upload").hidden) return;
-  const items = [...e.dataTransfer.items].filter((i) => i.kind === "file");
-  if (items.some((i) => i.webkitGetAsEntry()?.isDirectory)) return status("不支援拖曳整個資料夾");
-  const files = [...e.dataTransfer.files];
-  if (files.length) upload(files);
-});
-addEventListener("hashchange", () => { status(""); load(); });
 addEventListener("beforeunload", (e) => { if (uploading) e.preventDefault(); });
 
-function start() {
+async function start() {
   $("login").hidden = true;
   $("app").hidden = false;
-  status("");
-  refresh();
+  navigated();
+  await refresh();
+  if (!$("app").hidden) files.focus({ preventScroll: true });
 }
 start();
