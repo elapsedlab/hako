@@ -1,0 +1,220 @@
+package main
+
+import (
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+const testPassword = "correct horse"
+
+type client struct {
+	t      *testing.T
+	s      *server
+	url    string
+	dir    string
+	cookie *http.Cookie
+}
+
+func setup(t *testing.T) *client {
+	t.Helper()
+	dir := filepath.Join(t.TempDir(), "root")
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := newServer(root, testPassword)
+	s.failWait = 0
+	ts := httptest.NewServer(s.handler())
+	t.Cleanup(func() { ts.Close(); root.Close() })
+	c := &client{t: t, s: s, url: ts.URL, dir: dir}
+	res, _ := c.do("POST", "/api/login", testPassword)
+	if res.StatusCode != 204 || len(res.Cookies()) != 1 {
+		t.Fatalf("login: %d", res.StatusCode)
+	}
+	c.cookie = res.Cookies()[0]
+	return c
+}
+
+func (c *client) do(method, target, body string, headers ...string) (*http.Response, string) {
+	c.t.Helper()
+	req, err := http.NewRequest(method, c.url+target, strings.NewReader(body))
+	if err != nil {
+		c.t.Fatal(err)
+	}
+	if c.cookie != nil {
+		req.AddCookie(c.cookie)
+	}
+	for i := 0; i < len(headers); i += 2 {
+		req.Header.Set(headers[i], headers[i+1])
+	}
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		c.t.Fatal(err)
+	}
+	defer res.Body.Close()
+	b, _ := io.ReadAll(res.Body)
+	return res, string(b)
+}
+
+func (c *client) want(code int, method, target, body string, headers ...string) string {
+	c.t.Helper()
+	res, b := c.do(method, target, body, headers...)
+	if res.StatusCode != code {
+		c.t.Fatalf("%s %s: got %d (%s), want %d", method, target, res.StatusCode, strings.TrimSpace(b), code)
+	}
+	return b
+}
+
+func (c *client) put(name, content string) {
+	c.t.Helper()
+	if err := os.WriteFile(filepath.Join(c.dir, name), []byte(content), 0o644); err != nil {
+		c.t.Fatal(err)
+	}
+}
+
+func TestAuth(t *testing.T) {
+	c := setup(t)
+	if !c.cookie.HttpOnly || c.cookie.SameSite != http.SameSiteStrictMode {
+		t.Error("cookie flags missing")
+	}
+	c.want(200, "GET", "/api/list", "")
+	c.want(204, "POST", "/api/logout", "")
+	c.want(401, "GET", "/api/list", "") // the old cookie is really dead
+
+	c.cookie = nil
+	c.want(401, "POST", "/api/login", "wrong")
+	for _, r := range [][2]string{
+		{"GET", "/api/list"}, {"GET", "/api/file?path=a"}, {"PUT", "/api/file?path=a"},
+		{"DELETE", "/api/file?path=a"}, {"POST", "/api/mkdir?path=a"}, {"POST", "/api/move?from=a&to=b"},
+	} {
+		c.want(401, r[0], r[1], "")
+	}
+}
+
+func TestExpiredSession(t *testing.T) {
+	c := setup(t)
+	for k := range c.s.sessions {
+		c.s.sessions[k] = time.Now().Add(-time.Second)
+	}
+	c.want(401, "GET", "/api/list", "")
+}
+
+func TestLoginThrottle(t *testing.T) {
+	c := setup(t)
+	for range cap(c.s.attempts) {
+		c.s.attempts <- struct{}{}
+	}
+	c.want(429, "POST", "/api/login", testPassword)
+	c.want(200, "GET", "/api/list", "") // existing sessions keep working
+}
+
+func TestCrossOrigin(t *testing.T) {
+	c := setup(t)
+	c.want(403, "POST", "/api/mkdir?path=x", "", "Sec-Fetch-Site", "cross-site")
+	c.want(403, "POST", "/api/mkdir?path=x", "", "Origin", "https://evil.example")
+}
+
+func TestRoundTrip(t *testing.T) {
+	c := setup(t)
+	name := url.QueryEscape("資料夾/報告 #1&.txt")
+	c.want(201, "POST", "/api/mkdir?path="+url.QueryEscape("資料夾"), "")
+	c.want(409, "POST", "/api/mkdir?path="+url.QueryEscape("資料夾"), "")
+	c.want(201, "PUT", "/api/file?path="+name, "one")
+	c.want(409, "PUT", "/api/file?path="+name, "two")
+	if got := c.want(200, "GET", "/api/file?path="+name, ""); got != "one" {
+		t.Fatalf("got %q", got)
+	}
+	c.want(201, "PUT", "/api/file?overwrite=1&path="+name, "two")
+	if got := c.want(206, "GET", "/api/file?path="+name, "", "Range", "bytes=1-"); got != "wo" {
+		t.Fatalf("got %q", got)
+	}
+	c.want(204, "POST", "/api/move?to=b.txt&from="+name, "")
+	c.want(404, "GET", "/api/file?path="+name, "")
+	c.put("taken", "keep")
+	c.want(409, "POST", "/api/move?from=b.txt&to=taken", "")
+	c.want(204, "DELETE", "/api/file?path="+url.QueryEscape("資料夾"), "")
+	c.want(404, "DELETE", "/api/file?path=nope", "")
+
+	left, _ := os.ReadDir(c.dir)
+	if len(left) != 2 { // b.txt, taken: no temporary files
+		t.Fatalf("left over: %v", left)
+	}
+}
+
+func TestContainment(t *testing.T) {
+	c := setup(t)
+	outside := filepath.Join(filepath.Dir(c.dir), "secret")
+	os.Mkdir(outside, 0o755)
+	os.WriteFile(filepath.Join(outside, "f.txt"), []byte("secret"), 0o644)
+	os.Symlink(outside, filepath.Join(c.dir, "link"))
+
+	c.want(404, "GET", "/api/file?path=../secret/f.txt", "")
+	c.want(403, "GET", "/api/file?path=link/f.txt", "")
+	c.want(403, "GET", "/api/list?path=link", "")
+	c.want(403, "PUT", "/api/file?path=link/new", "x")
+	c.want(403, "DELETE", "/api/file?path=link/f.txt", "")
+	c.want(400, "DELETE", "/api/file?path=/", "")
+	c.want(400, "DELETE", "/api/file?path=a/..", "")
+
+	// Deleting the link removes the link, not what it points to.
+	c.want(204, "DELETE", "/api/file?path=link", "")
+	if b, _ := os.ReadFile(filepath.Join(outside, "f.txt")); string(b) != "secret" {
+		t.Fatal("file outside the root was touched")
+	}
+}
+
+func TestActiveContentIsDownloaded(t *testing.T) {
+	c := setup(t)
+	for _, name := range []string{"x.html", "x.svg", "x.xml", "x"} {
+		c.put(name, "<script>alert(1)</script>")
+		res, _ := c.do("GET", "/api/file?path="+name, "")
+		if !strings.HasPrefix(res.Header.Get("Content-Disposition"), "attachment") ||
+			res.Header.Get("Content-Type") != "application/octet-stream" ||
+			res.Header.Get("X-Content-Type-Options") != "nosniff" {
+			t.Errorf("%s: %v", name, res.Header)
+		}
+	}
+}
+
+func TestInterruptedUpload(t *testing.T) {
+	c := setup(t)
+	c.put("a", "original")
+	conn, err := net.Dial("tcp", strings.TrimPrefix(c.url, "http://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	io.WriteString(conn, "PUT /api/file?overwrite=1&path=a HTTP/1.1\r\nHost: x\r\nCookie: "+
+		c.cookie.Name+"="+c.cookie.Value+"\r\nContent-Length: 1000\r\n\r\npartial")
+	conn.(*net.TCPConn).CloseWrite()
+	io.Copy(io.Discard, conn)
+	conn.Close()
+	time.Sleep(50 * time.Millisecond)
+	if b, _ := os.ReadFile(filepath.Join(c.dir, "a")); string(b) != "original" {
+		t.Fatalf("got %q", b)
+	}
+	if left, _ := os.ReadDir(c.dir); len(left) != 1 {
+		t.Fatalf("left over: %v", left)
+	}
+}
+
+func TestReadOnly(t *testing.T) {
+	c := setup(t)
+	c.s.readOnly = true
+	c.put("a", "x")
+	c.want(200, "GET", "/api/file?path=a", "")
+	c.want(403, "PUT", "/api/file?path=b", "x")
+	c.want(403, "DELETE", "/api/file?path=a", "")
+	c.want(403, "POST", "/api/mkdir?path=d", "")
+	c.want(403, "POST", "/api/move?from=a&to=b", "")
+}

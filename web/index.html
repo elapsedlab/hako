@@ -1,0 +1,38 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>hako</title>
+<link rel="icon" href="icon.svg">
+<link rel="stylesheet" href="style.css">
+<script src="app.js" defer></script>
+</head>
+<body>
+<form id="login" hidden>
+  <h1>hako</h1>
+  <label for="password">密碼</label>
+  <input id="password" type="password" autocomplete="current-password" required>
+  <button class="primary">登入</button>
+  <p id="login-error" role="alert"></p>
+</form>
+
+<main id="app" hidden>
+  <header>
+    <nav id="crumbs" aria-label="路徑"></nav>
+    <div class="actions">
+      <button id="upload" class="primary write">上傳</button>
+      <button id="mkdir" class="write">新增資料夾</button>
+      <button id="logout">登出</button>
+    </div>
+    <input id="picker" type="file" multiple hidden>
+  </header>
+  <p id="status" role="status"></p>
+  <table>
+    <thead><tr><th>名稱</th><th class="size">大小</th><th class="time">修改時間</th><th><span class="sr">操作</span></th></tr></thead>
+    <tbody id="rows"></tbody>
+  </table>
+  <p id="empty" hidden>這個資料夾是空的。</p>
+</main>
+</body>
+</html>
