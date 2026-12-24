@@ -26,6 +26,7 @@ function showLogin() {
   $("app").hidden = true;
   $("login").hidden = false;
   $("accounts").close();
+  $("backup").close();
   $($("user").value ? "password" : "user").focus();
 }
 
@@ -79,7 +80,7 @@ async function load() {
   if (path !== cwd) return; // the user has moved on
   entries = data.entries.sort((a, b) =>
     b.dir - a.dir || a.name.localeCompare(b.name, undefined, { numeric: true }));
-  $("manage").hidden = !data.admin;
+  $("manage").hidden = $("open-backup").hidden = !data.admin;
   $("logout").title = "目前帳號：" + data.user;
   render(data.readOnly);
 }
@@ -353,6 +354,27 @@ $("manage").onclick = async () => {
 };
 $("accounts-close").onclick = () => $("accounts").close();
 $("accounts").onclose = () => { $("token-text").value = ""; refresh(); };
+
+// --- backup ---
+
+const backupStatus = (text) => { $("backup-status").textContent = text; };
+
+$("open-backup").onclick = () => { backupStatus(""); $("backup").showModal(); };
+$("backup-close").onclick = () => $("backup").close();
+$("backup").onclose = () => $("backup-form").reset();
+$("backup-form").onsubmit = async (e) => {
+  e.preventDefault();
+  if ($("passphrase").value !== $("passphrase2").value) return backupStatus("兩次輸入的密語不同");
+  try {
+    await api("GET", "accounts"); // still signed in?
+  } catch (err) {
+    return backupStatus(err.message);
+  }
+  // A plain form post streams to disk; fetch would hold it all in memory.
+  $("backup-form").submit();
+  $("backup-form").reset();
+  backupStatus("已開始備份，請等瀏覽器顯示下載完成。");
+};
 
 // --- events ---
 

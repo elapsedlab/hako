@@ -61,9 +61,9 @@ textarea { font: .85rem/1.4 ui-monospace, monospace; }
 #account-list { list-style: none; margin: 0 0 1rem; padding: 0; }
 #account-list li { display: flex; flex-wrap: wrap; gap: .25rem .75rem; align-items: center; justify-content: space-between; padding: .5rem 0; border-bottom: 1px solid var(--line); }
 #account-list small { display: block; color: var(--muted); overflow-wrap: anywhere; }
-#account-form { display: grid; gap: .45rem; }
-#account-form button { justify-self: start; }
-#account-status { min-height: 1.5em; margin: .5rem 0; color: var(--accent); }
+#account-form, #backup-form { display: grid; gap: .45rem; }
+#account-form button, #backup-form button { justify-self: start; }
+#account-status, #backup-status { min-height: 1.5em; margin: .5rem 0; color: var(--accent); }
 
 @media (max-width: 40rem) {
   .time, thead { display: none; }

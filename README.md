@@ -1,8 +1,8 @@
 # hako
 
-極度輕量的網頁檔案管理器。一個 Go 執行檔，沒有第三方套件，沒有資料庫。
+極度輕量的網頁檔案管理器。一個 Go 執行檔，沒有資料庫，唯一的第三方套件是加密用的 [age](https://github.com/FiloSottile/age)。
 
-功能：瀏覽、上傳（可拖曳、多檔）、下載、預覽、新增資料夾、拖曳移動、改名、刪除、儲存空間用量、多帳號，以及給本地 AI 使用的 MCP。
+功能：瀏覽、上傳（可拖曳、多檔）、下載、預覽、新增資料夾、拖曳移動、改名、刪除、儲存空間用量、多帳號、加密備份，以及給本地 AI 使用的 MCP。
 
 ## 啟動
 
@@ -26,6 +26,7 @@ docker compose up -d --build
 | `HAKO_UID` / `HAKO_GID` | `1000` | 執行身分 |
 | `HAKO_BIND` | `127.0.0.1` | 開放給區網時設為 `0.0.0.0` |
 | `HAKO_PORT` | `8080` | 對外的連接埠 |
+| `HAKO_BACKUP_PASSPHRASE` | 無 | 用指令備份和還原時的密語，至少 12 個字元 |
 | `HAKO_READONLY` | `0` | `1` 為所有帳號唯讀 |
 | `HAKO_SECURE_COOKIE` | `0` | 使用 HTTPS 時設為 `1` |
 
@@ -37,7 +38,7 @@ docker compose up -d --build
 
 | | 登入方式 | 用途 |
 |---|---|---|
-| `admin` | 密碼 | 全部檔案、管理帳號 |
+| `admin` | 密碼 | 全部檔案、管理帳號、備份 |
 | 一般帳號 | 密碼 | 網頁 |
 | 服務帳號 | token | MCP 和 HTTP API，不能登入網頁 |
 
@@ -60,6 +61,38 @@ docker compose up -d --build
 - 同一個 token 也能使用 HTTP API，可寫的帳號在那裡可以刪除檔案。不要把 token 本身交給 AI 讀取。
 - AI 讀過的內容會進入它的對話。使用雲端模型時，內容會離開你的機器。
 
+## 備份與還原
+
+備份包含所有檔案、資料夾、權限、修改時間和帳號，不包含 `.env`。**忘記密語就無法解開。**
+
+網頁：`admin` 按「備份」，輸入密語後下載。
+
+指令（先在 `.env` 設定 `HAKO_BACKUP_PASSPHRASE`，並重新執行 `docker compose up -d`），可以放進 cron：
+
+```sh
+docker compose exec -T hako /hako backup > hako.tar.gz.age
+```
+
+指令失敗時會回傳非零的結束碼，留下的檔案不完整，不能使用。備份檔請放到另一台機器或硬碟。
+
+還原只能還原到空的資料夾，不會覆蓋任何東西。先停止 hako，把 `.env` 的 `HAKO_DATA` 和 `HAKO_CONFIG` 指向兩個新的空資料夾，再執行：
+
+```sh
+docker compose down
+docker compose run --rm -T hako restore < hako.tar.gz.age
+docker compose up -d
+```
+
+沒有 hako 時，也能用 [age](https://github.com/FiloSottile/age) 解開：
+
+```sh
+age -d hako.tar.gz.age | tar xz
+```
+
+- 備份期間有檔案正在改變時，備份內容不是同一瞬間的快照；檔案在讀取途中變短會使備份失敗。
+- 開始備份和還原時，會短暫使用約 256 MB 記憶體。
+- 裝置、socket 等特殊檔案會略過，並寫進記錄。
+
 ## 安全
 
 - 每個帳號的檔案操作都經過 Go 的 `os.Root`，`..` 和符號連結都無法離開它的資料夾。
@@ -72,7 +105,7 @@ docker compose up -d --build
 ## 已知限制
 
 - 刪除是永久的，沒有資源回收筒。
-- 還沒有備份功能，請自行備份 `HAKO_DATA` 和 `HAKO_CONFIG`。
+- 每次都是完整備份，沒有增量備份，也沒有內建排程。
 - 上傳不能續傳，中斷後要重新上傳。
 - 拖曳移動一次一個項目；手機請用「改名」修改路徑。
 - 一般帳號不能自己改密碼，由 `admin` 重設。

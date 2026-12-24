@@ -65,7 +65,9 @@ func stateDir(data string) (string, error) {
 func main() {
 	dir, addr := env("HAKO_ROOT", "."), env("HAKO_ADDR", "127.0.0.1:8080")
 	password := os.Getenv("HAKO_PASSWORD")
-	if password == "" {
+	if len(os.Args) > 1 {
+		password = "" // commands do not log in
+	} else if password == "" {
 		password = rand.Text()
 		log.Printf("HAKO_PASSWORD not set, using a temporary one for admin: %s", password)
 	} else if len(password) < minPassword {
@@ -82,6 +84,12 @@ func main() {
 	acc, err := loadAccounts(state, password)
 	if err != nil {
 		log.Fatalf("reading accounts: %v", err)
+	}
+	if len(os.Args) > 1 {
+		if err := command(os.Args[1], root, acc); err != nil {
+			log.Fatal(err)
+		}
+		return
 	}
 	s := newServer(root, acc)
 	s.readOnly = os.Getenv("HAKO_READONLY") == "1"

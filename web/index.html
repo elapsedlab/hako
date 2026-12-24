@@ -26,6 +26,7 @@
       <button id="upload" class="primary write">上傳</button>
       <button id="mkdir" class="write">新增資料夾</button>
       <button id="manage" hidden>帳號</button>
+      <button id="open-backup" hidden>備份</button>
       <button id="logout">登出</button>
     </div>
     <input id="picker" type="file" multiple hidden>
@@ -66,6 +67,20 @@
   </div>
   <p id="account-status" role="status"></p>
   <button id="accounts-close">關閉</button>
+</dialog>
+
+<dialog id="backup" aria-labelledby="backup-title">
+  <h2 id="backup-title">加密備份</h2>
+  <p>下載一個加密檔案，包含所有檔案和帳號。需要用密語才能還原，<strong>忘記密語就無法解開</strong>。</p>
+  <form id="backup-form" action="api/backup" method="post">
+    <label for="passphrase">密語（至少 12 個字元）</label>
+    <input id="passphrase" name="passphrase" type="password" minlength="12" autocomplete="new-password" required>
+    <label for="passphrase2">再輸入一次</label>
+    <input id="passphrase2" type="password" autocomplete="new-password" required>
+    <button class="primary">下載備份</button>
+  </form>
+  <p id="backup-status" role="status"></p>
+  <button id="backup-close">關閉</button>
 </dialog>
 </body>
 </html>

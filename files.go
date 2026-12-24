@@ -20,6 +20,9 @@ var (
 	errRO      = errors.New("read-only account")
 )
 
+// tmpPrefix starts the name of a file that is still being uploaded.
+const tmpPrefix = ".hako-"
+
 // store is one account's view of the files. The web API and MCP both go
 // through it, so its checks apply to every way in.
 //
@@ -102,7 +105,7 @@ func (st *store) write(p string, src io.Reader, overwrite bool) error {
 	if p = clean(p); p == "." {
 		return errIsRoot
 	}
-	tmp := path.Join(path.Dir(p), ".hako-"+rand.Text())
+	tmp := path.Join(path.Dir(p), tmpPrefix+rand.Text())
 	f, err := st.root.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
 	if err != nil {
 		return err

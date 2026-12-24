@@ -13,6 +13,7 @@ services:
       - "${HAKO_CONFIG:-./config}:/config"
     environment:
       HAKO_PASSWORD: "${HAKO_PASSWORD:?set HAKO_PASSWORD in .env}"
+      HAKO_BACKUP_PASSPHRASE: "${HAKO_BACKUP_PASSPHRASE:-}"
       HAKO_READONLY: "${HAKO_READONLY:-0}"
       HAKO_SECURE_COOKIE: "${HAKO_SECURE_COOKIE:-0}"
     read_only: true

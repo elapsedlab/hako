@@ -62,6 +62,8 @@ type server struct {
 
 	usageMu sync.Mutex
 	usages  map[string]usage // by account folder
+
+	backupMu sync.Mutex
 }
 
 func newServer(root *os.Root, acc *accounts) *server {
@@ -115,6 +117,8 @@ func (s *server) handler() http.Handler {
 	mux.HandleFunc("DELETE /api/accounts", s.auth(adminOnly(s.accountDelete)))
 	mux.HandleFunc("POST /api/accounts/reset", s.auth(adminOnly(s.accountReset)))
 
+	mux.HandleFunc("POST /api/backup", s.auth(adminOnly(s.backup)))
+
 	mux.HandleFunc("POST /mcp", s.auth(s.mcp))
 	mux.HandleFunc("GET /mcp", func(w http.ResponseWriter, _ *http.Request) { // no event stream
 		w.Header().Set("Allow", "POST")
@@ -149,7 +153,8 @@ func status(err error) int {
 		strings.Contains(err.Error(), "escapes from parent"): // os.Root has no exported error
 		return http.StatusForbidden
 	case errors.Is(err, errIsRoot), errors.Is(err, errBadMove), errors.Is(err, errNotDir), errors.Is(err, errNotFile),
-		errors.Is(err, errBinary), errors.Is(err, errBadName), errors.Is(err, errBadPassword):
+		errors.Is(err, errBinary), errors.Is(err, errBadName), errors.Is(err, errBadPassword),
+		errors.Is(err, errBadPassphrase):
 		return http.StatusBadRequest
 	}
 	return http.StatusInternalServerError

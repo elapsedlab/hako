@@ -48,6 +48,7 @@ func setup(t *testing.T) *client {
 
 func TestMain(m *testing.M) {
 	pbkdf2Rounds = 1
+	scryptWorkFactor = 1
 	os.Exit(m.Run())
 }
 
