@@ -910,8 +910,10 @@ const actions = {
 };
 const vias = { web: "網頁", api: "API", mcp: "MCP", command: "指令", system: "系統" };
 const auditTime = new Intl.DateTimeFormat("zh-TW", { dateStyle: "short", timeStyle: "medium", hour12: false });
-let auditLast = "";
+let auditQuery = {};   // of the rows shown
+let auditLast = null;  // the last row shown
 let auditRequest = 0;
+let auditTimer;
 
 function auditRow(e) {
   const action = el("td", { textContent: actions[e.action] || e.action });
@@ -920,18 +922,48 @@ function auditRow(e) {
   const target = el("td", { textContent: e.target === "." ? "所有檔案" : e.target || "" });
   if (e.to) target.append(" → " + e.to);
   if (e.error) target.append(el("small", { className: "failed", textContent: reason(e.error) }));
-  return el("tr", {},
-    el("td", { textContent: auditTime.format(new Date(e.time)) }),
-    el("td", {}, e.user || "–", el("small", { textContent: [vias[e.via] || e.via, e.ip].filter(Boolean).join("・") })),
-    action, target);
+  const user = el("td", {}, e.user ? el("button", {
+    type: "button", textContent: e.user, title: "只看 " + e.user,
+    onclick: () => { $("audit-user").value = e.user; loadAudit(); },
+  }) : "–", el("small", { textContent: [vias[e.via] || e.via, e.ip].filter(Boolean).join("・") }));
+  return el("tr", {}, el("td", { textContent: auditTime.format(new Date(e.time)) }), user, action, target);
 }
 
-async function loadAudit(more) {
+const kindGroups = { session: "登入", file: "檔案", account: "帳號管理", backup: "備份" };
+$("audit-kind").append(...Object.entries(kindGroups).map(([id, label]) => el("optgroup", { label },
+  el("option", { value: id, textContent: "所有" + label + "動作" }),
+  ...Object.entries(actions).filter(([a]) => a.startsWith(id + ".")).map(([value, textContent]) => el("option", { value, textContent })))));
+$("audit-via").append(...Object.entries(vias).map(([value, textContent]) => el("option", { value, textContent })));
+
+// The chosen time range as [from, to] for the server; "" = open.
+function auditRange() {
+  const range = $("audit-range").value;
+  const iso = (id, add) => ($(id).value ? new Date(Date.parse($(id).value) + add).toISOString() : "");
+  if (range === "custom") return [iso("audit-from", 0), iso("audit-to", 60000)]; // including the last minute
+  return [range ? new Date(Date.now() - range * 3600000).toISOString() : "", ""];
+}
+
+async function loadAudit(more = false) {
+  clearTimeout(auditTimer);
   const request = ++auditRequest;
-  const query = new URLSearchParams({
-    kind: $("audit-kind").value, text: $("audit-text").value.trim(),
-    failed: $("audit-failed").checked ? "1" : "", before: more ? auditLast : "",
-  });
+  if (!more) {
+    const [from, to] = auditRange();
+    const [sort, order] = $("audit-sort").value.split(" ");
+    $("audit-custom").hidden = $("audit-range").value !== "custom";
+    document.querySelectorAll("#audit th").forEach((th) => {
+      if (th.firstElementChild.dataset.sort === sort) th.setAttribute("aria-sort", order === "asc" ? "ascending" : "descending");
+      else th.removeAttribute("aria-sort");
+    });
+    auditQuery = {
+      from, to, sort, order, kind: $("audit-kind").value, user: $("audit-user").value.trim(), via: $("audit-via").value,
+      text: $("audit-text").value.trim(), failed: $("audit-failed").checked ? "1" : "",
+    };
+  }
+  const query = new URLSearchParams(auditQuery);
+  if (more) {
+    query.set("after", auditLast.time);
+    query.set("afterValue", auditLast[auditQuery.sort] || "");
+  }
   let data;
   try {
     data = await (await api("GET", "audit?" + query)).json();
@@ -945,22 +977,36 @@ async function loadAudit(more) {
     $("audit-scroll").scrollTop = 0;
   }
   $("audit-rows").append(...data.events.map(auditRow));
-  if (data.events.length) auditLast = data.events.at(-1).time;
+  if (data.events.length) auditLast = data.events.at(-1);
   $("audit-more").hidden = !data.more;
   const n = $("audit-rows").children.length;
-  $("audit-status").textContent = n ? "顯示 " + n.toLocaleString() + " 筆" + (data.more ? "，還有更早的" : "") : "沒有符合的紀錄";
+  $("audit-status").textContent = n ? "顯示 " + n.toLocaleString() + " 筆" + (data.more ? "，還有更多" : "") : "沒有符合的紀錄";
 }
 
-let auditTimer;
-$("open-audit").onclick = () => {
-  $("audit-form").reset();
-  $("audit-rows").replaceChildren();
-  $("audit").showModal();
+$("open-audit").onclick = async () => {
+  $("audit").showModal(); // with the filters used last
   loadAudit();
+  try {
+    const list = await (await api("GET", "accounts")).json();
+    $("audit-users").replaceChildren(...["admin", ...list.map((a) => a.name)].map((value) => el("option", { value })));
+  } catch { /* only suggestions */ }
 };
 $("audit-form").onsubmit = (e) => { e.preventDefault(); loadAudit(); };
-$("audit-kind").onchange = $("audit-failed").onchange = () => loadAudit();
-$("audit-text").oninput = () => { clearTimeout(auditTimer); auditTimer = setTimeout(loadAudit, 250); };
+$("audit-form").oninput = (e) => {
+  const typed = e.target.matches("input:not([type=checkbox])");
+  clearTimeout(auditTimer);
+  if (typed) auditTimer = setTimeout(loadAudit, 300);
+  else loadAudit();
+};
+$("audit-clear").onclick = () => { $("audit-form").reset(); loadAudit(); };
+document.querySelectorAll("#audit th button").forEach((b) => {
+  b.onclick = () => {
+    const [sort, order] = $("audit-sort").value.split(" ");
+    const first = b.dataset.sort === "time" ? "desc" : "asc";
+    $("audit-sort").value = b.dataset.sort + " " + (sort !== b.dataset.sort ? first : order === "asc" ? "desc" : "asc");
+    loadAudit();
+  };
+});
 $("audit-more").onclick = () => loadAudit(true);
 $("audit-close").onclick = () => $("audit").close();
 

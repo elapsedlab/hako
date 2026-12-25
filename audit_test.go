@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -145,7 +146,7 @@ func TestAuditPagesAcrossFiles(t *testing.T) {
 		}
 		// New events must not shift the pages.
 		l.add(event{Via: "system", Action: "file.upload", Target: "newer"})
-		query = "&before=" + url.QueryEscape(lastTime(page.Events))
+		query = "&after=" + url.QueryEscape(lastTime(page.Events))
 	}
 	if next != -1 {
 		t.Errorf("stopped before %d", next)
@@ -170,11 +171,84 @@ func TestAuditLimitsFailuresWithoutAccount(t *testing.T) {
 	}
 	l.add(event{User: "admin", Action: "session.login"})
 	l.endBurst("session.login")
-	events, _, err := l.find(context.Background(), auditFilter{})
+	events, _, err := l.find(context.Background(), auditFilter{desc: true})
 	if err != nil || len(events) != auditBurst+2 || events[0].Count != 500-auditBurst {
 		t.Fatalf("%d events, %v", len(events), err)
 	}
 	if n := len(events[2].User); n > auditMaxField+3 {
 		t.Errorf("name of %d bytes", n)
+	}
+}
+
+func TestAuditSortsAndFilters(t *testing.T) {
+	old := auditMaxSize
+	auditMaxSize = 10_000
+	defer func() { auditMaxSize = old }()
+	c := setup(t)
+	l := c.s.audit
+	users := []string{"amy", "bob", "chi"}
+	for i := range 330 { // several files and pages
+		l.add(event{User: users[i%3], Via: []string{"web", "mcp"}[i%2], Action: []string{"file.view", "file.delete"}[i%2], Target: fmt.Sprintf("p%03d", (i*7)%330)})
+	}
+	all := func(query string) (out []event) {
+		t.Helper()
+		after := ""
+		for {
+			page := c.audit(query + after)
+			out = append(out, page.Events...)
+			if !page.More {
+				return out
+			}
+			last := page.Events[len(page.Events)-1]
+			value := map[bool]string{true: last.User, false: last.Target}[strings.Contains(query, "sort=user")]
+			after = "&after=" + url.QueryEscape(lastTime(page.Events)) + "&afterValue=" + url.QueryEscape(value)
+		}
+	}
+	for query, less := range map[string]func(a, b event) bool{
+		"sort=time&order=asc":    func(a, b event) bool { return a.Time.Before(b.Time) },
+		"sort=time&order=desc":   func(a, b event) bool { return a.Time.After(b.Time) },
+		"sort=target&order=asc":  func(a, b event) bool { return a.Target < b.Target },
+		"sort=target&order=desc": func(a, b event) bool { return a.Target > b.Target },
+		"sort=user&order=asc":    func(a, b event) bool { return a.User < b.User || a.User == b.User && a.Time.After(b.Time) },
+		"sort=user&order=desc":   func(a, b event) bool { return a.User > b.User || a.User == b.User && a.Time.After(b.Time) },
+	} {
+		got := all("kind=file&" + query)
+		if len(got) != 330 {
+			t.Errorf("%s: %d events", query, len(got))
+		}
+		for i := 1; i < len(got); i++ {
+			if !less(got[i-1], got[i]) {
+				t.Errorf("%s: wrong order at %d", query, i)
+				break
+			}
+		}
+	}
+
+	byTime := all("kind=file&order=asc")
+	at := func(i int) string { return url.QueryEscape(lastTime(byTime[i : i+1])) }
+	for query, want := range map[string]int{
+		"user=amy": 110, "user=am": 0, "via=mcp&kind=file": 165, "kind=file.delete": 165, "kind=file.del": 0,
+		"kind=file&from=" + at(10): 320, "kind=file&to=" + at(10): 10, "from=" + at(10) + "&to=" + at(20): 10,
+		"user=bob&via=web&kind=file.view&text=P0": len(slices.DeleteFunc(slices.Clone(byTime), func(e event) bool {
+			return e.User != "bob" || e.Via != "web" || !strings.HasPrefix(e.Target, "p0")
+		})),
+	} {
+		if n := len(all(query)); n != want {
+			t.Errorf("%s: %d events, want %d", query, n, want)
+		}
+	}
+	c.want(400, "GET", "/api/audit?from=yesterday", "")
+}
+
+func BenchmarkAuditFind(b *testing.B) {
+	l := newAudit(b.TempDir())
+	for i := range 400_000 { // fills all files
+		l.add(event{User: "amy", Via: "web", IP: "192.168.1.20", Action: "file.download", Target: fmt.Sprintf("文件/專案/報告-%06d.pdf", i*7919%400_000)})
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, _, err := l.find(context.Background(), auditFilter{sort: "target"}); err != nil {
+			b.Fatal(err)
+		}
 	}
 }

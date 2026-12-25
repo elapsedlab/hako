@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -12,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -162,23 +164,72 @@ func (l *audit) name(i int) string {
 	return l.file + "." + strconv.Itoa(i)
 }
 
+// auditFilter chooses events. Empty fields match everything.
 type auditFilter struct {
-	before string // continue after the event with this time
-	kind   string // first part of the action
-	text   string // in the account, path or address
-	failed bool
+	kind     string // an action, or its first part
+	user     string
+	via      string
+	text     string // in the account, path or address
+	from, to time.Time
+	failed   bool
+
+	sort string // user, action or target; anything else is by time
+	desc bool
+
+	// The last event of the page before: only what comes after it is found.
+	// Its sort value is given too, as the event itself may be gone by then.
+	after      time.Time
+	afterValue string
 }
 
 func (f *auditFilter) match(e *event) bool {
-	if f.kind != "" && !strings.HasPrefix(e.Action, f.kind+".") || f.failed && e.Error == "" {
+	switch {
+	case f.kind != "" && e.Action != f.kind && !strings.HasPrefix(e.Action, f.kind+"."),
+		f.user != "" && e.User != f.user,
+		f.via != "" && e.Via != f.via,
+		f.failed && e.Error == "",
+		!f.from.IsZero() && e.Time.Before(f.from),
+		!f.to.IsZero() && !e.Time.Before(f.to):
 		return false
 	}
 	return f.text == "" || strings.Contains(strings.ToLower(e.User+"\n"+e.Target+"\n"+e.To+"\n"+e.IP), strings.ToLower(f.text))
 }
 
-// find returns a page of events, newest first, and whether there are more.
-func (l *audit) find(ctx context.Context, filter auditFilter) (events []event, more bool, err error) {
-	events = []event{}
+func (f *auditFilter) value(e *event) string {
+	switch f.sort {
+	case "user":
+		return e.User
+	case "action":
+		return e.Action
+	case "target":
+		return e.Target
+	}
+	return ""
+}
+
+// compare orders events as they are shown. Among equal values the newest
+// comes first.
+func (f *auditFilter) compare(a, b *event) int { return f.compareValue(a, f.value(b), b.Time) }
+
+func (f *auditFilter) compareValue(a *event, value string, at time.Time) int {
+	switch f.sort {
+	case "user", "action", "target":
+		c := strings.Compare(f.value(a), value)
+		if f.desc {
+			c = -c
+		}
+		return cmp.Or(c, at.Compare(a.Time))
+	}
+	if f.desc {
+		return at.Compare(a.Time)
+	}
+	return a.Time.Compare(at)
+}
+
+// find returns a page of events and whether there are more. It reads the
+// whole log but holds only the page: the most there can be, 60 MB, takes about half a second.
+func (l *audit) find(ctx context.Context, filter auditFilter) (page []event, more bool, err error) {
+	page = []event{}
 	if l.file == "" {
 		return
 	}
@@ -198,31 +249,31 @@ func (l *audit) find(ctx context.Context, filter auditFilter) (events []event, m
 	}
 	l.mu.Unlock()
 
-	skipping := filter.before != ""
 	for _, f := range files {
 		err := linesBackward(f, func(line []byte) bool {
 			var e event
 			if ctx.Err() != nil || json.Unmarshal(line, &e) != nil {
 				return ctx.Err() == nil
 			}
-			if skipping {
-				skipping = e.Time.Format(time.RFC3339Nano) != filter.before
+			if !filter.match(&e) || !filter.after.IsZero() && filter.compareValue(&e, filter.afterValue, filter.after) <= 0 {
 				return true
 			}
-			if filter.match(&e) {
-				if len(events) == auditPage {
-					more = true
-					return false
-				}
-				events = append(events, e)
+			i, _ := slices.BinarySearchFunc(page, &e, func(a event, b *event) int { return filter.compare(&a, b) })
+			if i == auditPage {
+				more = true
+				return true
+			}
+			page = slices.Insert(page, i, e)
+			if len(page) > auditPage {
+				page, more = page[:auditPage], true
 			}
 			return true
 		})
-		if err = errors.Join(err, ctx.Err()); err != nil || more {
-			return events, more, err
+		if err = errors.Join(err, ctx.Err()); err != nil {
+			return nil, false, err
 		}
 	}
-	return events, false, nil
+	return page, more, nil
 }
 
 // linesBackward calls yield for every line, last one first, until it returns
@@ -325,9 +376,21 @@ func (s *server) removeFile(r *http.Request, a *access, p string) error {
 }
 
 func (s *server) auditList(w http.ResponseWriter, r *http.Request, _ *access) {
-	events, more, err := s.audit.find(r.Context(), auditFilter{
-		before: query(r, "before"), kind: query(r, "kind"), text: query(r, "text"), failed: query(r, "failed") == "1",
-	})
+	f := auditFilter{
+		kind: query(r, "kind"), user: query(r, "user"), via: query(r, "via"), text: query(r, "text"),
+		failed: query(r, "failed") == "1",
+		sort:   query(r, "sort"), desc: query(r, "order") != "asc", afterValue: query(r, "afterValue"),
+	}
+	for key, t := range map[string]*time.Time{"from": &f.from, "to": &f.to, "after": &f.after} {
+		if v := query(r, key); v != "" {
+			var err error
+			if *t, err = time.Parse(time.RFC3339Nano, v); err != nil {
+				http.Error(w, "bad request", http.StatusBadRequest)
+				return
+			}
+		}
+	}
+	events, more, err := s.audit.find(r.Context(), f)
 	if err != nil {
 		fail(w, err)
 		return
