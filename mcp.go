@@ -232,9 +232,9 @@ var mcpTools = []mcpTool{
 		required: []string{"query"}, run: mcpSearch,
 	},
 	{
-		name: "read_file", desc: "Read a text file. Long files come in parts: continue with the offset given at the end.",
+		name: "read_file", desc: "Read a text file such as .txt, .md or .csv, or the text of a Word .docx or PDF file. Long files come in parts: continue with the offset given at the end.",
 		props: object{"path": prop("string", "File to read"),
-			"offset": prop("integer", "Byte to start at, default 0"),
+			"offset": prop("integer", "Byte of the text to start at, default 0"),
 			"limit":  prop("integer", fmt.Sprintf("Most bytes to return, default %d, at most %d", mcpReadDefault, mcpReadMax))},
 		required: []string{"path"}, run: mcpRead,
 	},
@@ -334,15 +334,25 @@ func mcpRead(s *server, r *http.Request, a *access, in *mcpArgs) (string, error)
 	}
 	limit = max(min(limit, mcpReadMax), utf8.UTFMax)
 	offset := max(in.Offset, 0)
-	b, err := io.ReadAll(io.NewSectionReader(f, offset, limit))
+	var src io.ReaderAt = f
+	size := info.Size()
+	if doc, ok, err := documentText(r.Context(), in.Path, f, size); err != nil {
+		return "", err
+	} else if ok {
+		src, size = bytes.NewReader(doc), int64(len(doc))
+	}
+	b, err := io.ReadAll(io.NewSectionReader(src, offset, limit))
 	if err != nil {
 		return "", err
 	}
 	if bytes.IndexByte(b, 0) >= 0 {
+		if strings.EqualFold(path.Ext(in.Path), ".doc") {
+			return "", errOldWord
+		}
 		return "", errBinary
 	}
 	end := offset + int64(len(b))
-	if end < info.Size() {
+	if end < size {
 		// Do not cut a character in half.
 		for i := 1; i < utf8.UTFMax && i <= len(b); i++ {
 			if c := b[len(b)-i]; utf8.RuneStart(c) {
@@ -355,8 +365,8 @@ func mcpRead(s *server, r *http.Request, a *access, in *mcpArgs) (string, error)
 		}
 	}
 	text := strings.ToValidUTF8(string(b), "\uFFFD")
-	if end < info.Size() {
-		text += fmt.Sprintf("\n\n[hako: %d of %d bytes; continue with offset %d]", end, info.Size(), end)
+	if end < size {
+		text += fmt.Sprintf("\n\n[hako: %d of %d bytes; continue with offset %d]", end, size, end)
 	}
 	return text, nil
 }
