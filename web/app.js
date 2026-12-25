@@ -718,54 +718,107 @@ addEventListener("drop", (e) => {
 
 // --- accounts ---
 
-const accountStatus = (text) => { $("account-status").textContent = text; };
+// The dialog shows one of these at a time.
+const accountViews = ["account-list", "account-form", "reset-form", "token-box"];
+let accountList = [];
+let resetting = null; // the account whose password is being reset
 
-async function loadAccounts() {
-  const list = await (await api("GET", "accounts")).json();
-  const items = list.map((a) => el("li", {},
-    el("span", {}, a.name, el("small", {
-      textContent: (a.service ? "服務帳號" : "一般帳號") + "・" + (a.readOnly ? "唯讀" : "可寫") +
-        "・" + (a.home === "." ? "全部資料夾" : a.home),
-    })),
-    el("span", {},
-      el("button", {
-        textContent: a.readOnly ? "改為可寫" : "改為唯讀",
-        onclick: () => account("PATCH", "accounts?name=" + enc(a.name), { readOnly: !a.readOnly }, "已更新 " + a.name),
-      }),
-      el("button", { textContent: a.service ? "重發 token" : "重設密碼", onclick: () => reset(a) }),
-      el("button", {
-        textContent: "刪除",
-        onclick: () => {
-          if (confirm("要刪除帳號 " + a.name + " 嗎？它會立即失效，檔案會保留。")) {
-            account("DELETE", "accounts?name=" + enc(a.name), undefined, "已刪除 " + a.name);
-          }
-        },
-      }))));
-  $("account-list").replaceChildren(el("li", {},
-    el("span", {}, "admin", el("small", { textContent: "管理員" }))), ...items);
+function accountStatus(text, failed = false) {
+  $("account-status").textContent = text;
+  $("account-status").classList.toggle("failed", failed);
 }
 
-// Runs one change, then shows the new list. Resolves to the response or null.
-async function account(method, url, body, done) {
-  $("token-box").hidden = true;
+function clearAccountForms() {
+  $("account-form").reset();
+  $("reset-form").reset();
+  $("token-text").value = "";
+  document.querySelectorAll("[data-reveal]").forEach((button) => reveal(button, false));
+  accessChosen = false;
+  updateAccountForm();
+}
+
+function showAccountView(view, title, focus = "accounts-title") {
+  for (const id of accountViews) $(id).hidden = id !== view;
+  const isList = view === "account-list";
+  $("accounts-back").hidden = isList;
+  $("account-add").hidden = !isList;
+  $("accounts-title").textContent = title;
+  accountStatus("");
+  $(focus).focus();
+}
+
+function showAccountList(status = "") {
+  clearAccountForms();
+  showAccountView("account-list", "帳號");
+  accountStatus(status);
+}
+
+const homeLabel = (home) => (home === "." ? "全部檔案" : home);
+
+function accountRow(a) {
+  const access = el("select", { ariaLabel: a.name + " 的權限" },
+    el("option", { value: "write", textContent: "可寫" }), el("option", { value: "read", textContent: "唯讀" }));
+  access.value = a.readOnly ? "read" : "write";
+  access.onchange = async () => {
+    const readOnly = access.value === "read";
+    access.disabled = true;
+    const res = await account("PATCH", "accounts?name=" + enc(a.name), { readOnly });
+    access.disabled = false;
+    if (res) {
+      a.readOnly = readOnly;
+      accountStatus(a.name + " 已改為" + (readOnly ? "唯讀" : "可寫"));
+    } else {
+      access.value = a.readOnly ? "read" : "write";
+    }
+    access.focus();
+  };
+  const remove = async () => {
+    if (!confirm("要刪除帳號 " + a.name + " 嗎？它會立即失效，檔案會保留。")) return;
+    if (await account("DELETE", "accounts?name=" + enc(a.name))) reloadAccounts("已刪除 " + a.name);
+  };
+  return el("li", {},
+    icon(a.service ? "key" : "people", "line"),
+    el("div", { className: "about" }, el("strong", { textContent: a.name }),
+      el("small", { textContent: (a.service ? "服務帳號" : "一般帳號") + "・" + homeLabel(a.home) })),
+    el("div", { className: "actions" }, access,
+      el("button", { textContent: a.service ? "重發 token" : "重設密碼", onclick: () => reset(a) }),
+      el("button", { className: "failed", textContent: "刪除", onclick: remove })));
+}
+
+async function loadAccounts() {
+  accountList = await (await api("GET", "accounts")).json();
+  $("account-list").replaceChildren(
+    el("li", {}, icon("people", "line"), el("div", { className: "about" }, el("strong", { textContent: "admin" }),
+      el("small", { textContent: "管理員・全部檔案" }))),
+    ...accountList.map(accountRow));
+}
+
+async function reloadAccounts(status) {
+  showAccountList(status);
+  try {
+    await loadAccounts();
+  } catch (e) {
+    accountStatus(e.message, true);
+  }
+}
+
+// Runs one change. Resolves to the response or null.
+async function account(method, url, body) {
   accountStatus("");
   try {
-    const res = await api(method, url, body);
-    await loadAccounts();
-    accountStatus(done);
-    return res;
+    return await api(method, url, body);
   } catch (e) {
-    accountStatus(e.message);
+    accountStatus(e.message, true);
     return null;
   }
 }
 
-function showToken(name, token) {
-  $("token-name").textContent = name;
+function showToken(a, token, title) {
+  showAccountView("token-box", title);
+  $("token-access").textContent = "可以使用：" + homeLabel(a.home) + "（" +
+    (a.readOnly ? "唯讀，AI 不能新增或修改檔案" : "可寫") + "）";
   $("token-url").value = new URL("mcp", location.href.split("#")[0]).href;
   $("token-text").value = token;
-  $("token-box").hidden = false;
-  $("token-box").scrollIntoView({ block: "nearest" });
 }
 
 document.querySelectorAll("[data-copy]").forEach((button) => {
@@ -775,61 +828,102 @@ document.querySelectorAll("[data-copy]").forEach((button) => {
     try {
       await navigator.clipboard.writeText(input.value);
     } catch { // only available over HTTPS and on localhost
-      if (!document.execCommand("copy")) return accountStatus("無法自動複製，請手動複製");
+      if (!document.execCommand("copy")) return accountStatus("無法自動複製，請手動複製", true);
     }
     accountStatus("已複製");
   };
 });
 
+function reveal(button, show) {
+  $(button.dataset.reveal).type = show ? "text" : "password";
+  button.textContent = show ? "隱藏" : "顯示";
+}
+document.querySelectorAll("[data-reveal]").forEach((button) => {
+  button.onclick = () => reveal(button, $(button.dataset.reveal).type === "password");
+});
+
 async function reset(a) {
-  let password;
-  if (a.service) {
-    if (!confirm("要重發 " + a.name + " 的 token 嗎？舊的會立即失效。")) return;
-  } else {
-    password = prompt(a.name + " 的新密碼（至少 8 個字元）");
-    if (!password) return;
+  if (!a.service) {
+    resetting = a;
+    showAccountView("reset-form", "重設 " + a.name + " 的密碼", "reset-password");
+    return;
   }
-  const res = await account("POST", "accounts/reset?name=" + enc(a.name), { password },
-    a.service ? "已重發 token" : "已重設密碼，" + a.name + " 需要重新登入");
-  if (res && a.service) showToken(a.name, (await res.json()).token);
+  if (!confirm("要重發 " + a.name + " 的 token 嗎？舊的會立即失效。")) return;
+  const res = await account("POST", "accounts/reset?name=" + enc(a.name), {});
+  if (res) showToken(a, (await res.json()).token, a.name + " 的新 token");
 }
 
-const isService = () => $("account-form").elements.kind.value === "service";
+$("reset-form").onsubmit = async (e) => {
+  e.preventDefault();
+  const { name } = resetting;
+  const button = e.submitter;
+  button.disabled = true;
+  const res = await account("POST", "accounts/reset?name=" + enc(name), { password: $("reset-password").value });
+  button.disabled = false;
+  if (res) showAccountList("已重設 " + name + " 的密碼");
+};
+
+const fields = $("account-form").elements;
+let accessChosen = false; // until then, the access follows the kind of account
+
+function updateAccountForm() {
+  const service = fields.kind.value === "service";
+  if (!accessChosen) fields.access.value = service ? "read" : "write";
+  $("new-password-row").hidden = $("new-password").disabled = service;
+  $("new-home-row").hidden = $("new-home").disabled = fields.scope.value === "all";
+  $("write-hint").textContent = service ? "AI 可以新增、覆蓋和移動檔案；程式用 API 還能刪除" : "可以上傳、移動和刪除檔案";
+  $("read-hint").textContent = service ? "AI 只能查看和讀取檔案" : "只能查看和下載檔案";
+}
 
 $("account-form").onchange = (e) => {
-  if (e.target.name !== "kind") return;
-  $("new-password-row").hidden = isService();
-  $("new-password").disabled = isService();
-  $("new-readonly").checked = isService();
+  if (e.target.name === "access") accessChosen = true;
+  updateAccountForm();
 };
 
 $("account-form").onsubmit = async (e) => {
   e.preventDefault();
   const name = $("new-name").value;
-  const service = isService();
-  const res = await account("POST", "accounts", {
-    name, service, home: $("new-home").value, readOnly: $("new-readonly").checked,
-    password: service ? "" : $("new-password").value,
-  }, "已新增 " + name);
+  if (name === "admin" || accountList.some((a) => a.name === name)) {
+    accountStatus("已經有帳號叫 " + name + "，請換一個名稱", true);
+    $("new-name").focus();
+    return;
+  }
+  const service = fields.kind.value === "service";
+  const a = {
+    name, service, home: fields.scope.value === "all" ? "." : $("new-home").value.trim(),
+    readOnly: fields.access.value === "read",
+  };
+  const button = e.submitter;
+  button.disabled = true;
+  const res = await account("POST", "accounts", { ...a, password: service ? "" : $("new-password").value });
+  button.disabled = false;
   if (!res) return;
   const { token } = await res.json();
-  $("account-form").reset();
-  $("new-password-row").hidden = $("new-password").disabled = false;
-  if (token) showToken(name, token);
+  await reloadAccounts("已新增 " + name);
+  if (token) showToken(a, token, "已新增 " + name);
 };
 
-$("manage").onclick = async () => {
-  $("token-box").hidden = true;
-  accountStatus("");
-  $("accounts").showModal();
+$("account-add").onclick = async () => {
+  clearAccountForms();
+  showAccountView("account-form", "新增帳號", "new-name");
   try {
-    await loadAccounts();
-  } catch (e) {
-    accountStatus(e.message);
-  }
+    const folders = (await list("")).entries.filter((e) => e.dir).map((e) => e.name);
+    $("home-options").replaceChildren(...folders.map((value) => el("option", { value })));
+  } catch { /* only suggestions */ }
 };
+
+$("manage").onclick = () => {
+  $("accounts").showModal();
+  reloadAccounts();
+};
+$("accounts-back").onclick = $("token-done").onclick = () => showAccountList();
 $("accounts-close").onclick = () => $("accounts").close();
-$("accounts").onclose = () => { $("token-text").value = ""; $("token-box").hidden = true; refresh(); };
+$("accounts").oncancel = (e) => { // Esc goes back to the list first
+  if (!$("account-list").hidden) return;
+  e.preventDefault();
+  showAccountList();
+};
+$("accounts").onclose = () => { clearAccountForms(); refresh(); };
 
 // --- backup ---
 
