@@ -2,7 +2,6 @@ package main
 
 import (
 	"bytes"
-	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -133,10 +132,14 @@ func (s *server) mcp(w http.ResponseWriter, r *http.Request, a *access) {
 		i := slices.IndexFunc(mcpTools, func(t mcpTool) bool { return t.name == req.Params.Name })
 		if i < 0 || (mcpTools[i].writes && a.store.readOnly) {
 			log.Printf("mcp account=%s tool=%q refused", a.Name, req.Params.Name)
+			if i >= 0 {
+				// The store refuses the change, which records the attempt.
+				s.callTool(r, a, &mcpTools[i], req.Params.Arguments)
+			}
 			rpcReply(w, http.StatusOK, req.ID, nil, &rpcError{Code: -32602, Message: "Unknown tool: " + req.Params.Name})
 			return
 		}
-		text, err := s.callTool(r.Context(), a, &mcpTools[i], req.Params.Arguments)
+		text, err := s.callTool(r, a, &mcpTools[i], req.Params.Arguments)
 		if err != nil {
 			text = err.Error()
 		}
@@ -199,7 +202,7 @@ type mcpTool struct {
 	writes     bool
 	props      object
 	required   []string
-	run        func(s *server, ctx context.Context, a *access, in *mcpArgs) (string, error)
+	run        func(s *server, r *http.Request, a *access, in *mcpArgs) (string, error)
 }
 
 func prop(typ, desc string) object { return object{"type": typ, "description": desc} }
@@ -218,7 +221,7 @@ var mcpTools = []mcpTool{
 	{
 		name: "list_files", desc: "List the files and folders in a folder. mtime is Unix milliseconds.",
 		props: object{"path": prop("string", "Folder; leave out for the top folder")},
-		run: func(_ *server, _ context.Context, a *access, in *mcpArgs) (string, error) {
+		run: func(_ *server, _ *http.Request, a *access, in *mcpArgs) (string, error) {
 			entries, err := a.store.list(in.Path)
 			return toJSON(entries), err
 		},
@@ -238,8 +241,8 @@ var mcpTools = []mcpTool{
 	{
 		name: "storage_info", desc: "Disk size, free space, and the number and total size of files, in bytes.",
 		props: object{},
-		run: func(s *server, ctx context.Context, a *access, _ *mcpArgs) (string, error) {
-			u, err := s.usage(ctx, a)
+		run: func(s *server, r *http.Request, a *access, _ *mcpArgs) (string, error) {
+			u, err := s.usage(r.Context(), a)
 			return toJSON(u), err
 		},
 	},
@@ -248,23 +251,23 @@ var mcpTools = []mcpTool{
 		props: object{"path": prop("string", "File to write"), "content": prop("string", "Full content"),
 			"overwrite": prop("boolean", "Replace an existing file, default false")},
 		required: []string{"path", "content"},
-		run: func(_ *server, _ context.Context, a *access, in *mcpArgs) (string, error) {
-			return "written", a.store.write(in.Path, strings.NewReader(in.Content), in.Overwrite)
+		run: func(s *server, r *http.Request, a *access, in *mcpArgs) (string, error) {
+			return "written", s.writeFile(r, a, in.Path, strings.NewReader(in.Content), in.Overwrite)
 		},
 	},
 	{
 		name: "create_folder", desc: "Create a folder. Its parent must exist.", writes: true,
 		props: object{"path": prop("string", "Folder to create")}, required: []string{"path"},
-		run: func(_ *server, _ context.Context, a *access, in *mcpArgs) (string, error) {
-			return "created", a.store.mkdir(in.Path)
+		run: func(s *server, r *http.Request, a *access, in *mcpArgs) (string, error) {
+			return "created", s.makeFolder(r, a, in.Path)
 		},
 	},
 	{
 		name: "move", desc: "Move or rename a file or folder. Never replaces an existing one.", writes: true,
 		props:    object{"from": prop("string", "Current path"), "to": prop("string", "New full path, including the name")},
 		required: []string{"from", "to"},
-		run: func(_ *server, _ context.Context, a *access, in *mcpArgs) (string, error) {
-			return "moved", a.store.move(in.From, in.To)
+		run: func(s *server, r *http.Request, a *access, in *mcpArgs) (string, error) {
+			return "moved", s.moveFile(r, a, in.From, in.To)
 		},
 	},
 }
@@ -277,11 +280,11 @@ func toJSON(v any) string {
 	return string(b)
 }
 
-func (s *server) callTool(ctx context.Context, a *access, t *mcpTool, raw json.RawMessage) (string, error) {
+func (s *server) callTool(r *http.Request, a *access, t *mcpTool, raw json.RawMessage) (string, error) {
 	in, err := parseArgs(t, raw)
 	var text string
 	if err == nil {
-		if text, err = t.run(s, ctx, a, in); err != nil {
+		if text, err = t.run(s, r, a, in); err != nil {
 			err = errors.New(message(err)) // no server paths or system details
 		}
 	}
@@ -318,8 +321,9 @@ func parseArgs(t *mcpTool, raw json.RawMessage) (*mcpArgs, error) {
 	return in, nil
 }
 
-func mcpRead(_ *server, _ context.Context, a *access, in *mcpArgs) (string, error) {
+func mcpRead(s *server, r *http.Request, a *access, in *mcpArgs) (string, error) {
 	f, info, err := a.store.open(in.Path)
+	s.audit.addRead(newEvent(r, a, "file.view", a.fullPath(in.Path), err), in.Offset > 0)
 	if err != nil {
 		return "", err
 	}
@@ -357,7 +361,8 @@ func mcpRead(_ *server, _ context.Context, a *access, in *mcpArgs) (string, erro
 	return text, nil
 }
 
-func mcpSearch(_ *server, ctx context.Context, a *access, in *mcpArgs) (string, error) {
+func mcpSearch(_ *server, r *http.Request, a *access, in *mcpArgs) (string, error) {
+	ctx := r.Context()
 	query := strings.ToLower(in.Query)
 	type match struct {
 		Path string `json:"path"`

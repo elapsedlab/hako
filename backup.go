@@ -250,7 +250,9 @@ func (s *server) backup(w http.ResponseWriter, r *http.Request, a *access) {
 	h := w.Header()
 	h.Set("Content-Type", "application/octet-stream")
 	h.Set("Content-Disposition", `attachment; filename="`+time.Now().Format("hako-20060102-150405")+`.tar.gz.age"`)
-	if err := writeBackup(w, s.root, s.accounts.all(), passphrase); err != nil {
+	err := writeBackup(w, s.root, s.accounts.all(), passphrase)
+	s.record(r, a, "backup.download", "", err)
+	if err != nil {
 		log.Printf("backup failed: %v", err)
 		panic(http.ErrAbortHandler) // makes the browser report a failed download
 	}
@@ -258,7 +260,19 @@ func (s *server) backup(w http.ResponseWriter, r *http.Request, a *access) {
 }
 
 // command runs "hako backup" and "hako restore".
-func command(name string, root *os.Root, acc *accounts) error {
+func command(name string, root *os.Root, acc *accounts, log *audit) error {
+	err := runCommand(name, root, acc)
+	if name == "backup" || name == "restore" {
+		e := event{Via: "command", Action: "backup." + name}
+		if err != nil {
+			e.Error = err.Error()
+		}
+		log.add(e)
+	}
+	return err
+}
+
+func runCommand(name string, root *os.Root, acc *accounts) error {
 	passphrase := os.Getenv("HAKO_BACKUP_PASSPHRASE")
 	if len(passphrase) < minPassphrase {
 		return fmt.Errorf("set HAKO_BACKUP_PASSPHRASE to at least %d characters", minPassphrase)

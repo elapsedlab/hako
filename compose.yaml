@@ -3,7 +3,7 @@ services:
     build: .
     image: hako
     restart: unless-stopped
-    # Must be able to read and write HAKO_DATA and HAKO_CONFIG. Check yours with `id`.
+    # Must be able to read and write HAKO_DATA, HAKO_CONFIG and HAKO_BACKUPS. Check yours with `id`.
     user: "${HAKO_UID:-1000}:${HAKO_GID:-1000}"
     ports:
       # Local only by default. Set HAKO_BIND=0.0.0.0 to open it to the LAN.
@@ -11,9 +11,13 @@ services:
     volumes:
       - "${HAKO_DATA:-./data}:/data"
       - "${HAKO_CONFIG:-./config}:/config"
+      - "${HAKO_BACKUPS:-./backups}:/backups"
     environment:
       HAKO_PASSWORD: "${HAKO_PASSWORD:?set HAKO_PASSWORD in .env}"
       HAKO_BACKUP_PASSPHRASE: "${HAKO_BACKUP_PASSPHRASE:-}"
+      HAKO_BACKUP_AT: "${HAKO_BACKUP_AT:-}"
+      HAKO_BACKUP_KEEP: "${HAKO_BACKUP_KEEP:-7}"
+      TZ: "${HAKO_TZ:-UTC}"
       HAKO_READONLY: "${HAKO_READONLY:-0}"
       HAKO_SECURE_COOKIE: "${HAKO_SECURE_COOKIE:-0}"
     read_only: true

@@ -65,6 +65,7 @@ function showLogin() {
   $("login").hidden = false;
   $("accounts").close();
   $("backup").close();
+  $("audit").close();
   $($("user").value ? "password" : "user").focus();
 }
 
@@ -197,6 +198,7 @@ async function refresh() {
   if ($("app").hidden) return;
   await load();
   loadStorage();
+  if (!$("admin").hidden) loadBackup().catch(() => {});
 }
 
 // --- drawing ---
@@ -833,14 +835,60 @@ $("accounts").onclose = () => { $("token-text").value = ""; $("token-box").hidde
 
 const backupStatus = (text) => { $("backup-status").textContent = text; };
 
-$("open-backup").onclick = () => { backupStatus(""); $("backup").showModal(); };
+const reasons = {
+  "permission denied": "沒有權限", "not found": "找不到檔案或資料夾", "already exists": "同名的項目已存在",
+  "read-only account": "帳號是唯讀", "operation failed": "操作失敗", "more failures": "短時間內次數過多，合併成一筆",
+  "wrong account or password": "帳號或密碼錯誤", "wrong token": "token 無效", "password too short": "密碼太短",
+  "invalid account name": "帳號名稱不正確", "interrupted": "備份途中 hako 被中斷",
+  "cannot move a folder into itself": "不能移到自己裡面", "not allowed on the top folder": "不能對最上層這樣做",
+  "not a regular file": "不是一般檔案",
+  "the backup folder must not be inside HAKO_ROOT": "備份資料夾不能放在 HAKO_DATA 裡面",
+};
+function reason(text) {
+  if (reasons[text]) return reasons[text];
+  if (text.includes("no space left")) return "備份位置的空間不足";
+  if (text.includes("permission denied")) return "沒有權限（" + text + "）";
+  if (text.includes("no such file")) return "找不到備份資料夾（" + text + "）";
+  return text;
+}
+
+async function loadBackup() {
+  const b = await (await api("GET", "backup")).json();
+  const failed = b.automatic && !b.running && b.last.error !== "";
+  $("backup-alert").hidden = !failed;
+  const box = $("auto-backup");
+  if (!b.automatic) {
+    box.replaceChildren(el("p", { textContent: "未啟用。在 .env 設定 HAKO_BACKUP_AT 就會每天自動備份，步驟在 README。" }));
+    return b;
+  }
+  const row = (name, text, bad) => [el("dt", { textContent: name }), el("dd", { textContent: text, className: bad ? "failed" : "" })];
+  const time = (t) => formatTime(Date.parse(t));
+  const never = b.last.succeeded.startsWith("0001");
+  box.replaceChildren(
+    ...row("上次成功", never ? "還沒有" : time(b.last.succeeded) + "，" + formatSize(b.last.size)),
+    ...(b.running ? row("目前", "正在備份…") : []),
+    ...(failed ? row("上次失敗", time(b.last.started) + "：" + reason(b.last.error), true) : []),
+    ...(b.running ? [] : row("下次", Date.parse(b.next) <= Date.now() + 1000 ? "即將開始" : time(b.next))),
+    ...row("保留", b.folderOK ? "最近 " + b.keep + " 份，目前有 " + b.files + " 份" : "無法讀取備份資料夾", !b.folderOK));
+  return b;
+}
+
+$("open-backup").onclick = async () => {
+  backupStatus("");
+  $("backup").showModal();
+  try {
+    await loadBackup();
+  } catch (e) {
+    backupStatus(e.message);
+  }
+};
 $("backup-close").onclick = () => $("backup").close();
 $("backup").onclose = () => $("backup-form").reset();
 $("backup-form").onsubmit = async (e) => {
   e.preventDefault();
   if ($("passphrase").value !== $("passphrase2").value) return backupStatus("兩次輸入的密語不同");
-  try {
-    await api("GET", "accounts"); // still signed in?
+  try { // also checks that the session is still valid
+    if ((await loadBackup()).busy) return backupStatus("有備份正在進行，請等它完成再試。");
   } catch (err) {
     return backupStatus(err.message);
   }
@@ -849,6 +897,72 @@ $("backup-form").onsubmit = async (e) => {
   $("backup-form").reset();
   backupStatus("已開始備份，請等瀏覽器顯示下載完成。");
 };
+
+// --- audit log ---
+
+const actions = {
+  "session.login": "登入", "session.logout": "登出", "session.token": "使用 token",
+  "file.view": "讀取", "file.download": "下載", "file.upload": "上傳", "file.overwrite": "覆蓋",
+  "file.mkdir": "新增資料夾", "file.move": "移動／改名", "file.delete": "刪除",
+  "account.create": "新增帳號", "account.readonly": "改為唯讀", "account.writable": "改為可寫",
+  "account.reset": "重設密碼或 token", "account.delete": "刪除帳號",
+  "backup.download": "下載備份", "backup.auto": "自動備份", "backup.backup": "指令備份", "backup.restore": "還原備份",
+};
+const vias = { web: "網頁", api: "API", mcp: "MCP", command: "指令", system: "系統" };
+const auditTime = new Intl.DateTimeFormat("zh-TW", { dateStyle: "short", timeStyle: "medium", hour12: false });
+let auditLast = "";
+let auditRequest = 0;
+
+function auditRow(e) {
+  const action = el("td", { textContent: actions[e.action] || e.action });
+  if (e.count) action.append(" ×" + e.count.toLocaleString());
+  if (e.error) action.append(el("small", { className: "failed", textContent: "失敗" }));
+  const target = el("td", { textContent: e.target === "." ? "所有檔案" : e.target || "" });
+  if (e.to) target.append(" → " + e.to);
+  if (e.error) target.append(el("small", { className: "failed", textContent: reason(e.error) }));
+  return el("tr", {},
+    el("td", { textContent: auditTime.format(new Date(e.time)) }),
+    el("td", {}, e.user || "–", el("small", { textContent: [vias[e.via] || e.via, e.ip].filter(Boolean).join("・") })),
+    action, target);
+}
+
+async function loadAudit(more) {
+  const request = ++auditRequest;
+  const query = new URLSearchParams({
+    kind: $("audit-kind").value, text: $("audit-text").value.trim(),
+    failed: $("audit-failed").checked ? "1" : "", before: more ? auditLast : "",
+  });
+  let data;
+  try {
+    data = await (await api("GET", "audit?" + query)).json();
+  } catch (e) {
+    if (request === auditRequest) $("audit-status").textContent = e.message;
+    return;
+  }
+  if (request !== auditRequest) return; // the filter has changed
+  if (!more) {
+    $("audit-rows").replaceChildren();
+    $("audit-scroll").scrollTop = 0;
+  }
+  $("audit-rows").append(...data.events.map(auditRow));
+  if (data.events.length) auditLast = data.events.at(-1).time;
+  $("audit-more").hidden = !data.more;
+  const n = $("audit-rows").children.length;
+  $("audit-status").textContent = n ? "顯示 " + n.toLocaleString() + " 筆" + (data.more ? "，還有更早的" : "") : "沒有符合的紀錄";
+}
+
+let auditTimer;
+$("open-audit").onclick = () => {
+  $("audit-form").reset();
+  $("audit-rows").replaceChildren();
+  $("audit").showModal();
+  loadAudit();
+};
+$("audit-form").onsubmit = (e) => { e.preventDefault(); loadAudit(); };
+$("audit-kind").onchange = $("audit-failed").onchange = () => loadAudit();
+$("audit-text").oninput = () => { clearTimeout(auditTimer); auditTimer = setTimeout(loadAudit, 250); };
+$("audit-more").onclick = () => loadAudit(true);
+$("audit-close").onclick = () => $("audit").close();
 
 // --- toolbar ---
 

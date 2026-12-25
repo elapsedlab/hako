@@ -2,19 +2,19 @@
 
 極度輕量的網頁檔案管理器。一個 Go 執行檔，沒有資料庫，唯一的第三方套件是加密用的 [age](https://github.com/FiloSottile/age)。
 
-功能：瀏覽、上傳（可拖曳、多檔）、下載、預覽、新增資料夾、拖曳移動、改名、刪除、儲存空間用量、多帳號、加密備份，以及給本地 AI 使用的 MCP。
+功能：瀏覽、上傳（可拖曳、多檔）、下載、預覽、新增資料夾、拖曳移動、改名、刪除、儲存空間用量、多帳號、加密備份（可每天自動執行）、操作紀錄，以及給本地 AI 使用的 MCP。
 
 ## 啟動
 
 ```sh
 cp .env.example .env     # 填入 HAKO_PASSWORD，並設定 HAKO_DATA
-mkdir -p data config     # 先用自己的帳號建立，避免被 Docker 建成 root 所有
+mkdir -p data config backups  # 先用自己的帳號建立，避免被 Docker 建成 root 所有
 docker compose up -d --build
 ```
 
 開啟 <http://localhost:8080>，用帳號 `admin` 和 `HAKO_PASSWORD` 登入。
 
-出現「沒有權限」，或記錄顯示 `HAKO_STATE is not writable` 時，把 `.env` 的 `HAKO_UID`、`HAKO_GID` 改成這兩個資料夾擁有者的值。
+出現「沒有權限」，或記錄顯示 `HAKO_STATE is not writable` 時，把 `.env` 的 `HAKO_UID`、`HAKO_GID` 改成這些資料夾擁有者的值。
 
 ## 設定
 
@@ -22,15 +22,19 @@ docker compose up -d --build
 |---|---|---|
 | `HAKO_PASSWORD` | compose 必填 | 管理員 `admin` 的密碼，至少 8 個字元 |
 | `HAKO_DATA` | `./data` | 要管理的資料夾 |
-| `HAKO_CONFIG` | `./config` | 存放帳號資料，不能放在 `HAKO_DATA` 裡 |
+| `HAKO_CONFIG` | `./config` | 存放帳號資料和操作紀錄，不能放在 `HAKO_DATA` 裡 |
 | `HAKO_UID` / `HAKO_GID` | `1000` | 執行身分 |
 | `HAKO_BIND` | `127.0.0.1` | 開放給區網時設為 `0.0.0.0` |
 | `HAKO_PORT` | `8080` | 對外的連接埠 |
-| `HAKO_BACKUP_PASSPHRASE` | 無 | 用指令備份和還原時的密語，至少 12 個字元 |
+| `HAKO_BACKUP_PASSPHRASE` | 無 | 自動備份、用指令備份和還原時的密語，至少 12 個字元 |
+| `HAKO_BACKUP_AT` | 無 | 每天自動備份的時間，例如 `03:00`；不設定就不自動備份 |
+| `HAKO_TZ` | `UTC` | 時區，例如 `Asia/Taipei` |
+| `HAKO_BACKUP_KEEP` | `7` | 保留最近幾份自動備份 |
+| `HAKO_BACKUPS` | `./backups` | 自動備份的存放位置，不能放在 `HAKO_DATA` 裡 |
 | `HAKO_READONLY` | `0` | `1` 為所有帳號唯讀 |
 | `HAKO_SECURE_COOKIE` | `0` | 使用 HTTPS 時設為 `1` |
 
-不用 Docker 時，執行檔讀取 `HAKO_ROOT`（預設為目前目錄）、`HAKO_STATE`（預設為使用者設定目錄下的 `hako`）和 `HAKO_ADDR`（預設 `127.0.0.1:8080`）。
+不用 Docker 時，執行檔讀取 `HAKO_ROOT`（預設為目前目錄）、`HAKO_STATE`（預設為使用者設定目錄下的 `hako`）、`HAKO_BACKUP_DIR`（自動備份的位置）、`TZ` 和 `HAKO_ADDR`（預設 `127.0.0.1:8080`）。
 
 ## 帳號
 
@@ -38,7 +42,7 @@ docker compose up -d --build
 
 | | 登入方式 | 用途 |
 |---|---|---|
-| `admin` | 密碼 | 全部檔案、管理帳號、備份 |
+| `admin` | 密碼 | 全部檔案、管理帳號、備份、查看紀錄 |
 | 一般帳號 | 密碼 | 網頁 |
 | 服務帳號 | token | MCP 和 HTTP API，不能登入網頁 |
 
@@ -73,13 +77,35 @@ docker compose up -d --build
 | `write_file`、`create_folder`、`move` | ✓ |
 
 - 沒有刪除工具。覆蓋既有檔案必須明確指定 `overwrite`，舊內容無法復原。
-- 每次呼叫都會寫進記錄：`docker compose logs`。
+- 每次呼叫都會寫進 `docker compose logs`；讀寫檔案另外會出現在操作紀錄。
 - 同一個 token 也能使用 HTTP API，可寫的帳號在那裡可以刪除檔案。不要把 token 本身交給 AI 讀取。
 - AI 讀過的內容會進入它的對話。使用雲端模型時，內容會離開你的機器。
 
 ## 備份與還原
 
-備份包含所有檔案、資料夾、權限、修改時間和帳號，不包含 `.env`。**忘記密語就無法解開。**
+備份包含所有檔案、資料夾、權限、修改時間和帳號，不包含 `.env` 和操作紀錄。**忘記密語就無法解開。**
+
+### 自動備份
+
+在 `.env` 設定後，重新執行 `docker compose up -d`：
+
+```sh
+HAKO_BACKUP_PASSPHRASE='至少 12 個字元的密語'
+HAKO_BACKUP_AT=03:00
+HAKO_TZ=Asia/Taipei
+HAKO_BACKUP_KEEP=7
+HAKO_BACKUPS=/Volumes/Backup/hako    # 先建立這個資料夾
+```
+
+- 第一次啟用會立刻備份一次，可以馬上確認設定正確。結果在網頁的「備份」裡。
+- 到了時間電腦在睡眠或 hako 沒有執行，會在恢復後補做。
+- 失敗時每小時重試一次，側邊欄的「備份」會標示「失敗」。舊的備份只在新的成功後才刪除。
+- 只會刪除名稱是 `hako-auto-日期-時間.tar.gz.age` 的檔案，不動其他檔案。
+- 備份時需要多一份的空間。例如保留 7 份，要準備 8 份的空間。
+- 密語存在 `.env` 裡，能登入這台機器的人看得到。請另外保存一份；更換密語後，舊的備份仍要用舊密語解開。
+- 使用外接硬碟時，沒接上的話 Docker 可能會在原本的路徑建立空資料夾，備份就會存到內建硬碟。請偶爾確認檔案真的在外接硬碟上。
+
+### 手動備份
 
 網頁：`admin` 按「備份」，輸入密語後下載。
 
@@ -91,7 +117,7 @@ docker compose exec -T hako /hako backup > hako.tar.gz.age
 
 指令失敗時會回傳非零的結束碼，留下的檔案不完整，不能使用。備份檔請放到另一台機器或硬碟。
 
-還原只能還原到空的資料夾，不會覆蓋任何東西。先停止 hako，把 `.env` 的 `HAKO_DATA` 和 `HAKO_CONFIG` 指向兩個新的空資料夾，再執行：
+還原只能還原到空的資料夾，不會覆蓋任何東西。先停止 hako，把 `.env` 的 `HAKO_DATA` 和 `HAKO_CONFIG` 指向兩個新的空資料夾，再執行（自動備份的檔案在 `HAKO_BACKUPS`）：
 
 ```sh
 docker compose down
@@ -109,6 +135,18 @@ age -d hako.tar.gz.age | tar xz
 - 開始備份和還原時，會短暫使用約 256 MB 記憶體。
 - 裝置、socket 等特殊檔案會略過，並寫進記錄。
 
+## 操作紀錄
+
+`admin` 按「紀錄」查看，可以依類別、帳號、路徑、IP 篩選，或只看失敗的。
+
+- **會記錄**：登入和登出、讀取、下載、上傳、覆蓋、新增資料夾、移動、刪除、帳號管理、備份和還原，包括失敗的。每筆有時間、帳號、IP、來源（網頁、API、MCP、指令）和完整路徑。
+- **不會記錄**：檔案內容、密碼、token，以及瀏覽資料夾和搜尋。從外部直接改動 `HAKO_DATA` 的檔案，hako 也不會知道。
+- 紀錄存在 `HAKO_CONFIG` 的 `audit.jsonl`，一行一筆 JSON。每 10 MB 換一個檔案，保留最近 6 個，更早的會刪除。
+- 任何 hako 帳號都不能修改或刪除紀錄，但能登入這台機器的人可以。需要防竄改時，請把檔案持續送到另一台機器。
+- 分段讀取（例如播放影片）算一次。登入失敗每分鐘最多寫 10 筆，超過的合併成一筆，避免有人用大量失敗擠掉其他紀錄。
+- 在反向代理後面，或使用 Mac 和 Windows 的 Docker Desktop 時，IP 會是代理或 Docker 的位址。
+- 磁碟寫滿時檔案操作不會因此停止，寫不進去的紀錄會改寫到 `docker compose logs`。
+
 ## 安全
 
 - 每個帳號的檔案操作都經過 Go 的 `os.Root`，`..` 和符號連結都無法離開它的資料夾。
@@ -121,7 +159,7 @@ age -d hako.tar.gz.age | tar xz
 ## 已知限制
 
 - 刪除是永久的，沒有資源回收筒。
-- 每次都是完整備份，沒有增量備份，也沒有內建排程。
+- 每次都是完整備份，沒有增量備份。自動備份只能每天一次。
 - 上傳不能續傳，中斷後要重新上傳。
 - 不能拖曳整個資料夾上傳，也不顯示圖片縮圖。
 - 一般帳號不能自己改密碼，由 `admin` 重設。

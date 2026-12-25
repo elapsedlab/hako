@@ -38,7 +38,7 @@ func setup(t *testing.T) *client {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := newServer(root, acc)
+	s := newServer(root, acc, filepath.Join(filepath.Dir(dir), "state"))
 	s.failWait = 0
 	ts := httptest.NewServer(s.handler())
 	t.Cleanup(func() { ts.Close(); root.Close() })

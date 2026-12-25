@@ -22,8 +22,24 @@ func env(key, def string) string {
 	return def
 }
 
-// stateDir is where the accounts are kept. It must not be inside the served
-// folder, where accounts could read and replace it.
+// inside reports whether dir is data or a folder in it, following symlinks.
+func inside(dir, data string) (bool, error) {
+	var real [2]string
+	for i, p := range []string{dir, data} {
+		p, err := filepath.EvalSymlinks(p)
+		if err != nil {
+			return false, err
+		}
+		if real[i], err = filepath.Abs(p); err != nil {
+			return false, err
+		}
+	}
+	rel, err := filepath.Rel(real[1], real[0])
+	return err == nil && filepath.IsLocal(rel), nil
+}
+
+// stateDir is where the accounts and the audit log are kept. It must not be
+// inside the served folder, where accounts could read and replace them.
 func stateDir(data string) (string, error) {
 	dir := os.Getenv("HAKO_STATE")
 	if dir == "" {
@@ -36,21 +52,9 @@ func stateDir(data string) (string, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return "", err
 	}
-	real, err := filepath.EvalSymlinks(dir)
-	if err != nil {
+	if in, err := inside(dir, data); err != nil {
 		return "", err
-	}
-	realData, err := filepath.EvalSymlinks(data)
-	if err != nil {
-		return "", err
-	}
-	if real, err = filepath.Abs(real); err != nil {
-		return "", err
-	}
-	if realData, err = filepath.Abs(realData); err != nil {
-		return "", err
-	}
-	if rel, err := filepath.Rel(realData, real); err == nil && filepath.IsLocal(rel) {
+	} else if in {
 		return "", errors.New("HAKO_STATE must not be inside HAKO_ROOT")
 	}
 	// Fail at start rather than when the first account is created.
@@ -86,12 +90,15 @@ func main() {
 		log.Fatalf("reading accounts: %v", err)
 	}
 	if len(os.Args) > 1 {
-		if err := command(os.Args[1], root, acc); err != nil {
+		if err := command(os.Args[1], root, acc, newAudit(state)); err != nil {
 			log.Fatal(err)
 		}
 		return
 	}
-	s := newServer(root, acc)
+	s := newServer(root, acc, state)
+	if s.schedule, err = loadSchedule(state, dir); err != nil {
+		log.Fatal(err)
+	}
 	s.readOnly = os.Getenv("HAKO_READONLY") == "1"
 	s.secure = os.Getenv("HAKO_SECURE_COOKIE") == "1"
 
@@ -101,6 +108,9 @@ func main() {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	if s.schedule != nil {
+		go s.runSchedule(ctx)
+	}
 	done := make(chan struct{})
 	go func() {
 		defer close(done)

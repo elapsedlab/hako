@@ -64,9 +64,12 @@ type server struct {
 	usages  map[string]usage // by account folder
 
 	backupMu sync.Mutex
+	schedule *schedule // nil = no automatic backups
+	audit    *audit
 }
 
-func newServer(root *os.Root, acc *accounts) *server {
+// newServer keeps the audit log in the folder state.
+func newServer(root *os.Root, acc *accounts, state string) *server {
 	return &server{
 		root:     root,
 		accounts: acc,
@@ -74,6 +77,7 @@ func newServer(root *os.Root, acc *accounts) *server {
 		failWait: time.Second,
 		sessions: map[[32]byte]session{},
 		usages:   map[string]usage{},
+		audit:    newAudit(state),
 	}
 }
 
@@ -99,16 +103,16 @@ func (s *server) handler() http.Handler {
 	mux.HandleFunc("GET /api/storage", s.auth(s.storage))
 	mux.HandleFunc("GET /api/file", s.auth(s.download))
 	mux.HandleFunc("PUT /api/file", s.auth(func(w http.ResponseWriter, r *http.Request, a *access) {
-		reply(w, http.StatusCreated, a.store.write(query(r, "path"), r.Body, query(r, "overwrite") == "1"))
+		reply(w, http.StatusCreated, s.writeFile(r, a, query(r, "path"), r.Body, query(r, "overwrite") == "1"))
 	}))
 	mux.HandleFunc("DELETE /api/file", s.auth(func(w http.ResponseWriter, r *http.Request, a *access) {
-		reply(w, http.StatusNoContent, a.store.remove(query(r, "path")))
+		reply(w, http.StatusNoContent, s.removeFile(r, a, query(r, "path")))
 	}))
 	mux.HandleFunc("POST /api/mkdir", s.auth(func(w http.ResponseWriter, r *http.Request, a *access) {
-		reply(w, http.StatusCreated, a.store.mkdir(query(r, "path")))
+		reply(w, http.StatusCreated, s.makeFolder(r, a, query(r, "path")))
 	}))
 	mux.HandleFunc("POST /api/move", s.auth(func(w http.ResponseWriter, r *http.Request, a *access) {
-		reply(w, http.StatusNoContent, a.store.move(query(r, "from"), query(r, "to")))
+		reply(w, http.StatusNoContent, s.moveFile(r, a, query(r, "from"), query(r, "to")))
 	}))
 
 	mux.HandleFunc("GET /api/accounts", s.auth(adminOnly(s.accountList)))
@@ -117,7 +121,9 @@ func (s *server) handler() http.Handler {
 	mux.HandleFunc("DELETE /api/accounts", s.auth(adminOnly(s.accountDelete)))
 	mux.HandleFunc("POST /api/accounts/reset", s.auth(adminOnly(s.accountReset)))
 
+	mux.HandleFunc("GET /api/backup", s.auth(adminOnly(s.backupStatus)))
 	mux.HandleFunc("POST /api/backup", s.auth(adminOnly(s.backup)))
+	mux.HandleFunc("GET /api/audit", s.auth(adminOnly(s.auditList)))
 
 	mux.HandleFunc("POST /mcp", s.auth(s.mcp))
 	mux.HandleFunc("GET /mcp", func(w http.ResponseWriter, _ *http.Request) { // no event stream
@@ -162,6 +168,13 @@ func status(err error) int {
 
 // message is what a client gets to see. System errors go to the log only.
 func message(err error) string {
+	if status(err) == http.StatusInternalServerError {
+		log.Print(err)
+	}
+	return publicMessage(err)
+}
+
+func publicMessage(err error) string {
 	switch status(err) {
 	case http.StatusBadRequest:
 		return err.Error()
@@ -175,7 +188,6 @@ func message(err error) string {
 		}
 		return "permission denied"
 	}
-	log.Print(err)
 	return "operation failed"
 }
 
@@ -221,6 +233,7 @@ func (s *server) login(w http.ResponseWriter, r *http.Request) {
 	acc, ok := s.accounts.login(in.User, in.Password)
 	if !ok {
 		log.Printf("failed login as %q from %s", in.User, r.RemoteAddr)
+		s.audit.addFailure(event{User: in.User, Via: "web", IP: clientIP(r), Action: "session.login", Error: "wrong account or password"})
 		time.Sleep(s.failWait)
 		http.Error(w, "wrong account or password", http.StatusUnauthorized)
 		return
@@ -236,16 +249,18 @@ func (s *server) login(w http.ResponseWriter, r *http.Request) {
 	}
 	s.sessions[sha256.Sum256([]byte(token))] = session{acc.Name, acc.Hash, now.Add(sessionTTL)}
 	s.mu.Unlock()
+	s.record(r, &access{account: acc}, "session.login", "", nil)
 	s.setCookie(w, r, token, int(sessionTTL.Seconds()))
 	w.WriteHeader(http.StatusNoContent)
 }
 
-func (s *server) logout(w http.ResponseWriter, r *http.Request, _ *access) {
+func (s *server) logout(w http.ResponseWriter, r *http.Request, a *access) {
 	if c, err := r.Cookie(cookieName); err == nil {
 		s.mu.Lock()
 		delete(s.sessions, sha256.Sum256([]byte(c.Value)))
 		s.mu.Unlock()
 	}
+	s.record(r, a, "session.logout", "", nil)
 	s.setCookie(w, r, "", -1)
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -285,6 +300,13 @@ func (s *server) auth(next handler) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		acc, ok := s.identify(r)
 		if !ok {
+			if r.Header.Get("Authorization") != "" {
+				via := "api"
+				if r.URL.Path == "/mcp" {
+					via = "mcp"
+				}
+				s.audit.addFailure(event{Via: via, IP: clientIP(r), Action: "session.token", Error: "wrong token"})
+			}
 			w.Header().Set("WWW-Authenticate", "Bearer")
 			http.Error(w, "login required", http.StatusUnauthorized)
 			return
@@ -340,6 +362,13 @@ func (s *server) storage(w http.ResponseWriter, r *http.Request, a *access) {
 func (s *server) download(w http.ResponseWriter, r *http.Request, a *access) {
 	p := clean(query(r, "path"))
 	f, info, err := a.store.open(p)
+	ctype, inline := inlineTypes[strings.ToLower(path.Ext(p))]
+	inline = inline && query(r, "dl") == ""
+	action := "file.download"
+	if inline {
+		action = "file.view"
+	}
+	s.audit.addRead(newEvent(r, a, action, a.fullPath(p), err), r.Header.Get("Range") != "")
 	if err != nil {
 		fail(w, err)
 		return
@@ -347,8 +376,7 @@ func (s *server) download(w http.ResponseWriter, r *http.Request, a *access) {
 	defer f.Close()
 
 	h := w.Header()
-	ctype, inline := inlineTypes[strings.ToLower(path.Ext(p))]
-	if inline && query(r, "dl") == "" {
+	if inline {
 		if ctype == "text/plain" {
 			ctype += "; charset=utf-8"
 		}
@@ -405,6 +433,7 @@ func (s *server) accountCreate(w http.ResponseWriter, r *http.Request, a *access
 	}
 	token, err := s.accounts.create(
 		account{Name: in.Name, Service: in.Service, ReadOnly: in.ReadOnly, Home: home}, in.Password)
+	s.record(r, a, "account.create", in.Name, err)
 	if err != nil {
 		fail(w, err)
 		return
@@ -423,6 +452,11 @@ func (s *server) accountUpdate(w http.ResponseWriter, r *http.Request, a *access
 	if err == nil {
 		log.Printf("%s set account %s read-only=%t", a.Name, name, in.ReadOnly)
 	}
+	action := "account.writable"
+	if in.ReadOnly {
+		action = "account.readonly"
+	}
+	s.record(r, a, action, name, err)
 	reply(w, http.StatusNoContent, err)
 }
 
@@ -433,6 +467,7 @@ func (s *server) accountReset(w http.ResponseWriter, r *http.Request, a *access)
 	}
 	name := query(r, "name")
 	token, err := s.accounts.reset(name, in.Password)
+	s.record(r, a, "account.reset", name, err)
 	if err != nil {
 		fail(w, err)
 		return
@@ -444,6 +479,7 @@ func (s *server) accountReset(w http.ResponseWriter, r *http.Request, a *access)
 func (s *server) accountDelete(w http.ResponseWriter, r *http.Request, a *access) {
 	name := query(r, "name")
 	err := s.accounts.remove(name)
+	s.record(r, a, "account.delete", name, err)
 	if err == nil {
 		log.Printf("%s deleted account %s", a.Name, name)
 	}

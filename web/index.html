@@ -42,7 +42,8 @@
     <div id="admin" hidden>
       <h2>管理</h2>
       <button id="manage" class="place"><svg class="line"><use href="#i-people"/></svg>帳號</button>
-      <button id="open-backup" class="place"><svg class="line"><use href="#i-lock"/></svg>備份</button>
+      <button id="open-backup" class="place"><svg class="line"><use href="#i-lock"/></svg>備份<span id="backup-alert" title="上次自動備份失敗" hidden>失敗</span></button>
+      <button id="open-audit" class="place"><svg class="line"><use href="#i-list"/></svg>紀錄</button>
     </div>
     <footer>
       <div id="storage" hidden>
@@ -123,6 +124,9 @@
 
 <dialog id="backup" aria-labelledby="backup-title">
   <h2 id="backup-title">加密備份</h2>
+  <h3>自動備份</h3>
+  <dl id="auto-backup"></dl>
+  <h3>手動備份</h3>
   <p>下載一個加密檔案，包含所有檔案和帳號。需要用密語才能還原，<strong>忘記密語就無法解開</strong>。</p>
   <form id="backup-form" action="api/backup" method="post">
     <label for="passphrase">密語（至少 12 個字元）</label>
@@ -133,6 +137,30 @@
   </form>
   <p id="backup-status" role="status"></p>
   <button id="backup-close">關閉</button>
+</dialog>
+
+<dialog id="audit" aria-labelledby="audit-title">
+  <h2 id="audit-title">操作紀錄</h2>
+  <form id="audit-form">
+    <select id="audit-kind" aria-label="類別">
+      <option value="">所有動作</option>
+      <option value="session">登入</option>
+      <option value="file">檔案</option>
+      <option value="account">帳號管理</option>
+      <option value="backup">備份</option>
+    </select>
+    <input id="audit-text" type="search" placeholder="帳號、路徑或 IP" aria-label="搜尋帳號、路徑或 IP">
+    <label><input id="audit-failed" type="checkbox"> 只看失敗</label>
+  </form>
+  <div id="audit-scroll" tabindex="0" aria-label="紀錄">
+    <table>
+      <thead><tr><th>時間</th><th>帳號</th><th>動作</th><th>對象</th></tr></thead>
+      <tbody id="audit-rows"></tbody>
+    </table>
+    <button id="audit-more" hidden>載入更早的紀錄</button>
+  </div>
+  <p id="audit-status" role="status"></p>
+  <button id="audit-close">關閉</button>
 </dialog>
 </body>
 </html>
