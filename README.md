@@ -73,9 +73,10 @@ docker compose up -d --build
 
 | 工具 | 需要可寫 |
 |---|---|
-| `list_files`、`search_files`（只搜尋檔名）、`read_file`（只限文字檔）、`storage_info` | |
+| `list_files`、`search_files`（只搜尋檔名）、`read_file`（文字檔如 txt、md、csv，以及 Word 的 docx）、`storage_info` | |
 | `write_file`、`create_folder`、`move` | ✓ |
 
+- Word 只會讀出文字，不含圖片、頁首和頁尾；舊的 `.doc` 要先另存成 `.docx`。
 - 沒有刪除工具。覆蓋既有檔案必須明確指定 `overwrite`，舊內容無法復原。
 - 每次呼叫都會寫進 `docker compose logs`；讀寫檔案另外會出現在操作紀錄。
 - 同一個 token 也能使用 HTTP API，可寫的帳號在那裡可以刪除檔案。不要把 token 本身交給 AI 讀取。

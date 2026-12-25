@@ -159,7 +159,8 @@ func status(err error) int {
 		strings.Contains(err.Error(), "escapes from parent"): // os.Root has no exported error
 		return http.StatusForbidden
 	case errors.Is(err, errIsRoot), errors.Is(err, errBadMove), errors.Is(err, errNotDir), errors.Is(err, errNotFile),
-		errors.Is(err, errBinary), errors.Is(err, errBadName), errors.Is(err, errBadPassword),
+		errors.Is(err, errBinary), errors.Is(err, errOldWord), errors.Is(err, errBadWord), errors.Is(err, errBigInput),
+		errors.Is(err, errBadName), errors.Is(err, errBadPassword),
 		errors.Is(err, errBadPassphrase):
 		return http.StatusBadRequest
 	}
