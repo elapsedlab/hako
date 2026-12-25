@@ -48,6 +48,9 @@ func (s *server) usage(ctx context.Context, a *access) (usage, error) {
 				}
 				return nil // unreadable or just deleted
 			}
+			if a.store.hides(p) {
+				return skip(d)
+			}
 			if d.IsDir() {
 				if p != "." {
 					u.Dirs++

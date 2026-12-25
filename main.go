@@ -90,7 +90,7 @@ func main() {
 		log.Fatalf("reading accounts: %v", err)
 	}
 	if len(os.Args) > 1 {
-		if err := command(os.Args[1], root, acc, newAudit(state)); err != nil {
+		if err := command(os.Args[1], root, acc, state, newAudit(state)); err != nil {
 			log.Fatal(err)
 		}
 		return
@@ -98,6 +98,12 @@ func main() {
 	s := newServer(root, acc, state)
 	if s.schedule, err = loadSchedule(state, dir); err != nil {
 		log.Fatal(err)
+	}
+	if interrupted, err := s.restorer.open(); err != nil {
+		log.Fatalf("continuing after an interrupted restore: %v", err)
+	} else if interrupted {
+		log.Print("a restore was interrupted; the files are as before")
+		s.audit.add(event{Via: "system", Action: "backup.restore", Error: "interrupted"})
 	}
 	s.readOnly = os.Getenv("HAKO_READONLY") == "1"
 	s.secure = os.Getenv("HAKO_SECURE_COOKIE") == "1"
