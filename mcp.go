@@ -232,7 +232,7 @@ var mcpTools = []mcpTool{
 		required: []string{"query"}, run: mcpSearch,
 	},
 	{
-		name: "read_file", desc: "Read a text file such as .txt, .md or .csv, or the text of a Word .docx file. Long files come in parts: continue with the offset given at the end.",
+		name: "read_file", desc: "Read a text file such as .txt, .md or .csv, or the text of a Word .docx or PDF file. Long files come in parts: continue with the offset given at the end.",
 		props: object{"path": prop("string", "File to read"),
 			"offset": prop("integer", "Byte of the text to start at, default 0"),
 			"limit":  prop("integer", fmt.Sprintf("Most bytes to return, default %d, at most %d", mcpReadDefault, mcpReadMax))},
@@ -336,7 +336,7 @@ func mcpRead(s *server, r *http.Request, a *access, in *mcpArgs) (string, error)
 	offset := max(in.Offset, 0)
 	var src io.ReaderAt = f
 	size := info.Size()
-	if doc, ok, err := documentText(in.Path, f, size); err != nil {
+	if doc, ok, err := documentText(r.Context(), in.Path, f, size); err != nil {
 		return "", err
 	} else if ok {
 		src, size = bytes.NewReader(doc), int64(len(doc))

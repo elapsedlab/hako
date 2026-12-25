@@ -1,6 +1,6 @@
 # hako
 
-極度輕量的網頁檔案管理器。一個 Go 執行檔，沒有資料庫，唯一的第三方套件是加密用的 [age](https://github.com/FiloSottile/age)。
+極度輕量的網頁檔案管理器。一個 Go 執行檔，沒有資料庫，直接使用的第三方套件只有加密用的 [age](https://github.com/FiloSottile/age) 和讀 PDF 用的 [gopdf](https://github.com/Detective-XH/gopdf)。
 
 功能：瀏覽、上傳（可拖曳、多檔）、下載、預覽、新增資料夾、拖曳移動、改名、刪除、儲存空間用量、多帳號、加密備份（可每天自動執行）、操作紀錄，以及給本地 AI 使用的 MCP。
 
@@ -73,10 +73,11 @@ docker compose up -d --build
 
 | 工具 | 需要可寫 |
 |---|---|
-| `list_files`、`search_files`（只搜尋檔名）、`read_file`（文字檔如 txt、md、csv，以及 Word 的 docx）、`storage_info` | |
+| `list_files`、`search_files`（只搜尋檔名）、`read_file`（文字檔如 txt、md、csv，以及 Word 的 docx 和 PDF）、`storage_info` | |
 | `write_file`、`create_folder`、`move` | ✓ |
 
-- Word 只會讀出文字，不含圖片、頁首和頁尾；舊的 `.doc` 要先另存成 `.docx`。
+- Word 和 PDF 只會讀出文字，不含圖片；Word 也不含頁首和頁尾。舊的 `.doc` 要先另存成 `.docx`。掃描的 PDF 和需要密碼的 PDF 讀不到。
+- 中文文字檔請存成 UTF-8；Big5 的內容會變成亂碼。
 - 沒有刪除工具。覆蓋既有檔案必須明確指定 `overwrite`，舊內容無法復原。
 - 每次呼叫都會寫進 `docker compose logs`；讀寫檔案另外會出現在操作紀錄。
 - 同一個 token 也能使用 HTTP API，可寫的帳號在那裡可以刪除檔案。不要把 token 本身交給 AI 讀取。

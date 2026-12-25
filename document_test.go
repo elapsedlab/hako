@@ -3,6 +3,8 @@ package main
 import (
 	"archive/zip"
 	"bytes"
+	"compress/zlib"
+	"fmt"
 	"strings"
 	"testing"
 )
@@ -80,6 +82,61 @@ func TestMCPReadPlain(t *testing.T) {
 		c.put(name, "名稱,數量\n蘋果,3\n")
 		if got := b.ok("read_file", object{"path": name}); got != "名稱,數量\n蘋果,3\n" {
 			t.Errorf("%s: got %q", name, got)
+		}
+	}
+}
+
+// makePDF returns a PDF with one page per content stream. Its font uses Big5.
+func makePDF(trailer string, pages ...string) string {
+	var objs []string
+	var kids strings.Builder
+	for i, content := range pages {
+		var z bytes.Buffer
+		w := zlib.NewWriter(&z)
+		w.Write([]byte(content))
+		w.Close()
+		fmt.Fprintf(&kids, "%d 0 R ", 4+2*i)
+		objs = append(objs,
+			fmt.Sprintf("<</Type/Page/Parent 2 0 R/MediaBox[0 0 600 800]/Resources<</Font<</F 3 0 R>>>>/Contents %d 0 R>>", 5+2*i),
+			fmt.Sprintf("<</Filter/FlateDecode/Length %d>>stream\n%s\nendstream", z.Len(), z.String()))
+	}
+	objs = append([]string{"<</Type/Catalog/Pages 2 0 R>>",
+		fmt.Sprintf("<</Type/Pages/Kids[%s]/Count %d>>", kids.String(), len(pages)),
+		"<</Type/Font/Subtype/Type0/BaseFont/MingLiU/Encoding/ETen-B5-H/DescendantFonts[<</Type/Font/Subtype/CIDFontType2" +
+			"/BaseFont/MingLiU/CIDSystemInfo<</Registry(Adobe)/Ordering(CNS1)/Supplement 0>>/DW 1000>>]>>"}, objs...)
+	out := "%PDF-1.4\n"
+	xref := fmt.Sprintf("xref\n0 %d\n0000000000 65535 f \n", len(objs)+1)
+	for i, o := range objs {
+		xref += fmt.Sprintf("%010d 00000 n \n", len(out))
+		out += fmt.Sprintf("%d 0 obj%sendobj\n", i+1, o)
+	}
+	return out + xref + fmt.Sprintf("trailer<</Size %d/Root 1 0 R%s>>\nstartxref\n%d\n%%%%EOF", len(objs)+1, trailer, len(out))
+}
+
+func TestMCPReadPDF(t *testing.T) {
+	c := setup(t)
+	b := c.bot("bot", "", true)
+	// 右眼, a wide gap, then 左眼, and 右眼 on the next line and page.
+	const right, left = "<a56bb2b4> Tj", "<a5aab2b4> Tj"
+	c.put("eye.PDF", makePDF("", "BT /F 12 Tf 72 700 Td "+right+" 200 0 Td "+left+" -200 -20 Td "+right+" ET",
+		"BT /F 12 Tf 72 700 Td "+left+" ET"))
+	const want = "[page 1]\n右眼\t左眼\n右眼\n[page 2]\n左眼"
+	if got := b.ok("read_file", object{"path": "eye.PDF"}); got != want {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+	if got := b.ok("read_file", object{"path": "eye.PDF", "offset": 9, "limit": 4}); !strings.HasPrefix(got, "右\n") {
+		t.Fatalf("got %q", got)
+	}
+
+	c.put("scan.pdf", makePDF("", "0 0 99 99 re f"))
+	c.put("bad.pdf", "%PDF-1.4\nnothing here")
+	c.put("huge.pdf", makePDF("", strings.Repeat("BT /F 12 Tf "+right+" ET ", docMaxPage/20)))
+	c.put("locked.pdf", makePDF("/Encrypt<</Filter/Standard/V 1/R 2/P -4/O<"+strings.Repeat("00", 32)+">/U<"+
+		strings.Repeat("00", 32)+">>>/ID[<00><00>]", "BT ET"))
+	for name, want := range map[string]error{"scan.pdf": errNoText, "bad.pdf": errBadPDF,
+		"huge.pdf": errBadPDF, "locked.pdf": errLocked} {
+		if text, failed := b.call("read_file", object{"path": name}); !failed || text != want.Error() {
+			t.Errorf("%s: got %q", name, text)
 		}
 	}
 }
