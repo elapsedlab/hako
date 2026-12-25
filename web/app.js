@@ -742,7 +742,7 @@ async function loadAccounts() {
         },
       }))));
   $("account-list").replaceChildren(el("li", {},
-    el("span", {}, "admin", el("small", { textContent: "管理員・密碼由 HAKO_PASSWORD 設定" }))), ...items);
+    el("span", {}, "admin", el("small", { textContent: "管理員" }))), ...items);
 }
 
 // Runs one change, then shows the new list. Resolves to the response or null.
