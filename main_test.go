@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -308,4 +309,45 @@ func TestSearch(t *testing.T) {
 	amy.want(404, "GET", "/api/search?q=x&path=missing", "")
 	admin.cookie = nil
 	admin.want(401, "GET", "/api/search?q=x", "")
+}
+
+func TestFolders(t *testing.T) {
+	c := setup(t)
+	os.MkdirAll(filepath.Join(c.dir, "home/deep/deeper"), 0o755)
+	os.MkdirAll(filepath.Join(c.dir, "home/flat"), 0o755)
+	os.Mkdir(filepath.Join(c.dir, "other"), 0o755)
+	c.put("home/file.txt", "x")
+	c.put("home/flat/file.txt", "x")
+	os.Symlink("../other", filepath.Join(c.dir, "home/out"))
+
+	get := func(c *client, path string) map[string]bool {
+		var list []folder
+		if err := json.Unmarshal([]byte(c.want(200, "GET", "/api/folders?path="+url.QueryEscape(path), "")), &list); err != nil {
+			t.Fatal(err)
+		}
+		folders := map[string]bool{}
+		for _, f := range list {
+			folders[f.Name] = f.Parent
+		}
+		return folders
+	}
+	check := func(got, want map[string]bool) {
+		t.Helper()
+		if !maps.Equal(got, want) {
+			t.Errorf("got %v, want %v", got, want)
+		}
+	}
+	check(get(c, ""), map[string]bool{"home": true, "other": false})
+	check(get(c, "home"), map[string]bool{"deep": true, "flat": false, "out": false})
+	check(get(c, "home/flat"), map[string]bool{})
+
+	// An account sees the tree of its own folder only, also through links.
+	c.create(accountView{Name: "amy", Home: "home", Password: testPassword})
+	amy := c.login("amy", testPassword)
+	check(get(amy, ""), map[string]bool{"deep": true, "flat": false})
+	amy.want(404, "GET", "/api/folders?path=../other", "")
+	amy.want(403, "GET", "/api/folders?path=out", "")
+	amy.want(400, "GET", "/api/folders?path=file.txt", "")
+	amy.cookie = nil
+	amy.want(401, "GET", "/api/folders", "")
 }

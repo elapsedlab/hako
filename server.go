@@ -113,6 +113,7 @@ func (s *server) handler() http.Handler {
 	mux.HandleFunc("POST /api/login", s.login)
 	mux.HandleFunc("POST /api/logout", s.auth(s.logout))
 	mux.HandleFunc("GET /api/list", s.auth(s.list))
+	mux.HandleFunc("GET /api/folders", s.auth(s.folders))
 	mux.HandleFunc("GET /api/search", s.auth(s.search))
 	mux.HandleFunc("GET /api/storage", s.auth(s.storage))
 	mux.HandleFunc("GET /api/file", s.auth(s.download))
@@ -378,6 +379,15 @@ func (s *server) list(w http.ResponseWriter, r *http.Request, a *access) {
 	writeJSON(w, map[string]any{
 		"user": a.Name, "admin": a.admin, "readOnly": a.store.readOnly, "entries": entries,
 	})
+}
+
+func (s *server) folders(w http.ResponseWriter, r *http.Request, a *access) {
+	folders, err := a.store.folders(query(r, "path"))
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	writeJSON(w, folders)
 }
 
 // maxMatches is how many search results the web page gets.

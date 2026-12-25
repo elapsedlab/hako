@@ -5,6 +5,8 @@ const enc = encodeURIComponent;
 const isMac = /Mac|iPhone|iPad/.test(navigator.platform);
 
 let cwd = "";
+let tree = new Map();      // the folders in each open folder of the sidebar, by path
+let opened = new Set();    // paths of the folders open in the sidebar
 let entries = [];          // everything in the folder
 let found = null;          // search results, named by their path from cwd; null = not searching
 let nextQuery = "";        // search to run in the folder being opened
@@ -66,6 +68,9 @@ function remember(key, value) {
 function showLogin() {
   $("app").hidden = true;
   $("login").hidden = false;
+  treeRequest++; // the next account may see other folders
+  tree.clear();
+  opened.clear();
   $("accounts").close();
   $("backup").close();
   $("audit").close();
@@ -158,11 +163,16 @@ async function load() {
     found = null;
     $("files").scrollTop = 0;
   }
+  const moved = path !== cwd || !tree.size;
   cwd = path;
+  if (moved) {
+    for (let p = path; p; p = parent(p)) opened.add(p);
+    renderTree();
+  }
+  loadTree(moved);
   let data;
-  let top;
   try {
-    [data, top] = await Promise.all([list(path), path ? list("") : null]);
+    data = await list(path);
   } catch (e) {
     if (path !== cwd || !$("login").hidden) return;
     entries = [];
@@ -176,7 +186,6 @@ async function load() {
   $("admin").hidden = !data.admin;
   $("who").textContent = data.user;
   document.querySelectorAll(".write").forEach((b) => { b.hidden = readOnly; });
-  renderPlaces((top || data).entries);
   await search();
   if (nextSelected !== null && path === cwd) {
     const name = nextSelected;
@@ -185,6 +194,22 @@ async function load() {
     select(name);
     itemNode(name).scrollIntoView({ block: "nearest" });
   }
+}
+
+// Reads the open folders of the sidebar again.
+let treeRequest = 0;
+async function loadTree(reveal = false) {
+  const request = ++treeRequest;
+  const paths = ["", ...opened];
+  const results = await Promise.allSettled(paths.map(async (p) => (await api("GET", "folders?path=" + enc(p))).json()));
+  if (request !== treeRequest || results[0].status === "rejected") return;
+  tree = new Map();
+  results.forEach((r, i) => {
+    if (r.status === "fulfilled") tree.set(paths[i], r.value.sort((a, b) => a.name.localeCompare(b.name, "zh-TW", { numeric: true })));
+    else opened.delete(paths[i]); // deleted or renamed
+  });
+  renderTree();
+  if (reveal) $("places").querySelector(".current")?.scrollIntoView({ block: "nearest" });
 }
 
 // Shows what the search field asks for, or the whole folder if it is empty.
@@ -262,16 +287,49 @@ function arrange() {
     .sort((a, b) => b.dir - a.dir || (descending ? -compare(a, b) : compare(a, b)));
 }
 
-function renderPlaces(top) {
-  const current = cwd.split("/")[0];
-  const place = (name, path) => {
-    const a = el("a", { className: "place" + (path === current ? " current" : ""), href: hashFor(path), draggable: false },
+function renderTree() {
+  const focused = $("places").contains(document.activeElement) ? document.activeElement : null;
+  const focusedPath = focused?.closest(".branch").dataset.path;
+  // The folder being shown, or the closest one around it that is not closed.
+  let current = "";
+  for (const part of cwd ? cwd.split("/") : []) {
+    if (current && !opened.has(current)) break;
+    if (!tree.get(current)?.some((f) => f.name === part)) break;
+    current = join(current, part);
+  }
+
+  const branch = (name, path, hasFolders) => {
+    const link = el("a", { className: "place", href: hashFor(path), draggable: false, title: name },
       icon("folder"), el("span", { textContent: name }));
-    return dropTarget(a, path);
+    if (path === cwd) link.setAttribute("aria-current", "page");
+    const row = el("div", { className: "branch" + (path === current ? " current" : "") }, link);
+    row.dataset.path = path;
+    const item = el("li", {}, dropTarget(row, path));
+    if (path && hasFolders) {
+      const twist = el("button", { className: "twist", onclick: () => toggleFolder(path) }, icon("forward", "line"));
+      twist.setAttribute("aria-label", name + " 的子資料夾");
+      twist.setAttribute("aria-expanded", opened.has(path));
+      row.prepend(twist);
+    }
+    if (!path || opened.has(path)) {
+      const folders = tree.get(path) || [];
+      if (folders.length) item.append(el("ul", {}, ...folders.map((f) => branch(f.name, join(path, f.name), f.parent))));
+    }
+    return item;
   };
-  $("places").replaceChildren(place("所有檔案", ""),
-    ...top.filter((e) => e.dir).sort((a, b) => a.name.localeCompare(b.name, "zh-TW", { numeric: true }))
-      .map((e) => place(e.name, e.name)));
+  $("places").replaceChildren(el("ul", {}, branch("所有檔案", "", true)));
+
+  if (focused) {
+    const row = [...$("places").querySelectorAll(".branch")].find((r) => r.dataset.path === focusedPath);
+    (row?.querySelector(focused.matches(".twist") ? ".twist" : ".place") || row?.querySelector(".place"))?.focus();
+  }
+}
+
+function toggleFolder(path) {
+  if (opened.delete(path)) return renderTree();
+  opened.add(path);
+  renderTree();
+  loadTree();
 }
 
 function render() {
@@ -720,6 +778,23 @@ files.onkeydown = (e) => {
     return;
   }
   e.preventDefault();
+};
+
+$("places").onkeydown = (e) => {
+  if (e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return;
+  const row = e.target.closest(".branch");
+  const rows = [...$("places").querySelectorAll(".branch")];
+  const twist = row.querySelector(".twist");
+  const isOpen = twist?.getAttribute("aria-expanded") === "true";
+  let next = null;
+  if (e.key === "ArrowDown") next = rows[rows.indexOf(row) + 1];
+  else if (e.key === "ArrowUp") next = rows[rows.indexOf(row) - 1];
+  else if (e.key === "ArrowRight" && twist && !isOpen) twist.click();
+  else if (e.key === "ArrowLeft" && isOpen) twist.click();
+  else if (e.key === "ArrowLeft") next = rows.find((r) => row.dataset.path && r.dataset.path === parent(row.dataset.path));
+  else return;
+  e.preventDefault();
+  next?.querySelector(".place").focus();
 };
 
 // --- drag and drop ---
