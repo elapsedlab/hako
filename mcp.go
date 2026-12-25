@@ -90,16 +90,16 @@ func (s *server) mcp(w http.ResponseWriter, r *http.Request, a *access) {
 	}
 
 	header := r.Header.Get("MCP-Protocol-Version")
-	version, _ := req.Params.Meta["io.modelcontextprotocol/protocolVersion"].(string)
-	modern := version != "" || header >= mcpModern
+	requested, _ := req.Params.Meta["io.modelcontextprotocol/protocolVersion"].(string)
+	modern := requested != "" || header >= mcpModern
 	if modern {
-		if e := checkModern(r, &req, header, version); e != nil {
+		if e := checkModern(r, &req, header, requested); e != nil {
 			rpcReply(w, http.StatusBadRequest, req.ID, nil, e)
 			return
 		}
 	}
 
-	info := object{"name": "hako", "version": "0.2.0"}
+	info := object{"name": "hako", "version": version}
 	caps := object{"tools": object{}}
 	var result object
 	switch {

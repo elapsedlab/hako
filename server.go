@@ -21,6 +21,9 @@ import (
 //go:embed web
 var webFS embed.FS
 
+// version is shown on the login page and reported to MCP clients.
+const version = "0.2.0"
+
 const (
 	cookieName = "hako_session"
 	sessionTTL = 7 * 24 * time.Hour
@@ -95,8 +98,17 @@ func (s *server) handler() http.Handler {
 	if err != nil {
 		panic(err)
 	}
+	index, err := fs.ReadFile(web, "index.html")
+	if err != nil {
+		panic(err)
+	}
+	index = bytes.ReplaceAll(index, []byte("{{version}}"), []byte(version))
 	mux := http.NewServeMux()
 	mux.Handle("GET /", http.FileServerFS(web))
+	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Write(index)
+	})
 	mux.HandleFunc("POST /api/login", s.login)
 	mux.HandleFunc("POST /api/logout", s.auth(s.logout))
 	mux.HandleFunc("GET /api/list", s.auth(s.list))

@@ -27,9 +27,11 @@ input, select { padding: .4rem .55rem; border: 1px solid var(--line); border-rad
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 svg.line { width: 1.25em; height: 1.25em; flex: none; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
 
-#login { display: grid; gap: .5rem; max-width: 17rem; margin: 20vh auto 0; padding: 0 1rem; }
+#login { display: flex; flex-direction: column; gap: .5rem; max-width: 17rem; min-height: 100dvh; margin: 0 auto; padding: 20vh 1rem 1rem; }
 #login h1 { margin: 0; color: var(--accent); }
 #login-error { margin: 0; min-height: 1.5em; color: var(--accent); }
+#login footer { margin-top: auto; font-size: .8rem; color: var(--muted); text-align: center; white-space: nowrap; }
+#login footer a { color: inherit; }
 
 #app { display: grid; grid-template: minmax(0, 1fr) / 13.5rem minmax(0, 1fr); height: 100dvh; user-select: none; -webkit-user-select: none; }
 #app.no-sidebar { grid-template-columns: minmax(0, 1fr); }

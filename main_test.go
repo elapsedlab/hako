@@ -134,6 +134,15 @@ func TestAuth(t *testing.T) {
 	}
 }
 
+func TestLoginPageVersion(t *testing.T) {
+	c := setup(t)
+	c.cookie = nil
+	page := c.want(200, "GET", "/", "")
+	if !strings.Contains(page, "v"+version+" ") || strings.Contains(page, "{{") {
+		t.Error("the login page does not show the version")
+	}
+}
+
 func TestExpiredSession(t *testing.T) {
 	c := setup(t)
 	for k := range c.s.sessions {
