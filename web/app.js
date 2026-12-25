@@ -6,6 +6,9 @@ const isMac = /Mac|iPhone|iPad/.test(navigator.platform);
 
 let cwd = "";
 let entries = [];          // everything in the folder
+let found = null;          // search results, named by their path from cwd; null = not searching
+let nextQuery = "";        // search to run in the folder being opened
+let nextSelected = null;   // item to select in the folder being opened
 let shown = [];            // filtered and sorted
 let selected = new Set();  // names
 let anchor = null;         // where a shift-selection starts
@@ -14,7 +17,7 @@ let readOnly = true;
 let disk = null;
 let dragged = null;        // paths being dragged
 let renaming = false;
-let uploading = false;
+let uploading = null;      // the AbortController of the running upload
 let touch = false;
 
 const errors = {
@@ -45,11 +48,11 @@ const base = (path) => path.split("/").pop();
 const hashFor = (path) => "#/" + path.split("/").map(enc).join("/");
 
 let toastTimer;
-function toast(text, stay = false) {
+function toast(text) {
   clearTimeout(toastTimer);
   $("toast").textContent = text;
   $("toast").hidden = !text;
-  if (!stay) toastTimer = setTimeout(() => { $("toast").hidden = true; }, 5000);
+  toastTimer = setTimeout(() => { $("toast").hidden = true; }, 5000);
 }
 
 // Settings are a convenience; storage may be unavailable.
@@ -78,10 +81,10 @@ function check(code) {
   throw new Error(errors[code] || "操作失敗（" + code + "）");
 }
 
-async function api(method, url, body) {
+async function api(method, url, body, signal) {
   let res;
   try {
-    res = await fetch("api/" + url, { method, body: body && JSON.stringify(body) });
+    res = await fetch("api/" + url, { method, body: body && JSON.stringify(body), signal });
   } catch {
     throw new Error("無法連線到伺服器");
   }
@@ -126,7 +129,10 @@ const kinds = [
   ["code", "程式碼", "js ts go py sh css html json yaml yml toml ini conf xml c h cpp rs java rb php sql"],
 ];
 const kindOf = new Map(kinds.flatMap(([id, label, exts]) => exts.split(" ").map((x) => [x, { id, label }])));
-const extension = (name) => (name.lastIndexOf(".") > 0 ? name.slice(name.lastIndexOf(".") + 1).toLowerCase() : "");
+function extension(path) {
+  const name = base(path);
+  return name.lastIndexOf(".") > 0 ? name.slice(name.lastIndexOf(".") + 1).toLowerCase() : "";
+}
 function kind(e) {
   if (e.dir) return { id: "folder", label: "資料夾" };
   const ext = extension(e.name);
@@ -147,7 +153,9 @@ async function load() {
   if (path !== cwd) {
     selected.clear();
     anchor = cursor = null;
-    $("filter").value = "";
+    $("filter").value = nextQuery;
+    nextQuery = "";
+    found = null;
     $("files").scrollTop = 0;
   }
   cwd = path;
@@ -169,7 +177,41 @@ async function load() {
   $("who").textContent = data.user;
   document.querySelectorAll(".write").forEach((b) => { b.hidden = readOnly; });
   renderPlaces((top || data).entries);
-  render();
+  await search();
+  if (nextSelected !== null && path === cwd) {
+    const name = nextSelected;
+    nextSelected = null;
+    if (!shown.some((e) => e.name === name)) return;
+    select(name);
+    itemNode(name).scrollIntoView({ block: "nearest" });
+  }
+}
+
+// Shows what the search field asks for, or the whole folder if it is empty.
+let searchRequest;
+async function search() {
+  clearTimeout(searchTimer);
+  searchRequest?.abort();
+  const query = $("filter").value.trim();
+  if (!query) {
+    found = null;
+    render();
+    return;
+  }
+  const request = searchRequest = new AbortController();
+  try {
+    const data = await (await api("GET", "search?path=" + enc(cwd) + "&q=" + enc(query), undefined, request.signal)).json();
+    if (request.signal.aborted) return;
+    found = { query, ...data };
+    render();
+  } catch (e) {
+    if (!request.signal.aborted) toast(e.message);
+  }
+}
+let searchTimer;
+function searchSoon() {
+  clearTimeout(searchTimer);
+  searchTimer = setTimeout(search, 200);
 }
 
 async function loadStorage() {
@@ -208,15 +250,15 @@ let descending = recall("descending", "") === "1";
 let view = recall("view", "icons");
 
 function arrange() {
-  const text = $("filter").value.trim().toLowerCase();
-  const byName = (a, b) => a.name.localeCompare(b.name, "zh-TW", { numeric: true });
+  const byName = (a, b) => base(a.name).localeCompare(base(b.name), "zh-TW", { numeric: true }) ||
+    a.name.localeCompare(b.name, "zh-TW", { numeric: true });
   const compare = {
     name: byName,
     mtime: (a, b) => a.mtime - b.mtime || byName(a, b),
     size: (a, b) => a.size - b.size || byName(a, b),
     kind: (a, b) => kind(a).label.localeCompare(kind(b).label, "zh-TW") || byName(a, b),
   }[sort] || byName;
-  shown = entries.filter((e) => e.name.toLowerCase().includes(text))
+  shown = [...(found ? found.entries : entries)]
     .sort((a, b) => b.dir - a.dir || (descending ? -compare(a, b) : compare(a, b)));
 }
 
@@ -256,11 +298,17 @@ function render() {
   });
   $("crumbs").replaceChildren(...crumbs);
 
+  $("found").hidden = !found;
+  $("search-all").hidden = !cwd;
+  if (found) {
+    $("found-text").textContent = "在「" + (cwd ? base(cwd) : "所有檔案") + "」" + (cwd ? "和子資料夾" : "") +
+      "搜尋「" + found.query + "」" + (found.more ? "，結果太多，只顯示前 " + shown.length + " 個" : "");
+  }
   $("files").replaceChildren(...shown.map(renderItem));
   if (!shown.length) {
     $("files").append(el("p", {
       className: "empty",
-      textContent: entries.length ? "沒有符合的名稱" : readOnly ? "這個資料夾是空的" : "這個資料夾是空的，把檔案拖進來就能上傳",
+      textContent: found ? "找不到名稱符合的檔案或資料夾" : readOnly ? "這個資料夾是空的" : "這個資料夾是空的，把檔案拖進來就能上傳",
     }));
   }
   renderSelection();
@@ -273,8 +321,13 @@ function renderItem(e, i) {
   if (!e.dir && ext && ext.length <= 5) picture.append(el("span", { className: "ext", textContent: ext.toUpperCase() }));
   const more = el("button", { className: "item-more", tabIndex: -1 }, icon("more", "line"));
   more.setAttribute("aria-label", e.name + " 的動作");
+  const main = el("span", { className: "main" }, picture, el("span", { className: "name", textContent: base(e.name) }));
+  if (found) {
+    const folder = parent(join(cwd, e.name));
+    main.append(el("span", { className: "where", textContent: folder || "所有檔案" }));
+  }
   const node = el("div", { className: "item", id: "item-" + i, draggable: !readOnly, title: e.name },
-    el("span", { className: "main" }, picture, el("span", { className: "name", textContent: e.name })),
+    main,
     el("span", { className: "meta mtime", textContent: formatTime(e.mtime) }),
     el("span", { className: "meta size", textContent: e.dir ? "–" : formatSize(e.size) }),
     el("span", { className: "meta kind", textContent: k.label }),
@@ -343,6 +396,20 @@ function moveCursor(step, range) {
 
 // --- actions ---
 
+// The selected paths, without those inside a folder that is also selected.
+function chosenPaths() {
+  const paths = chosen().map((e) => join(cwd, e.name));
+  return paths.filter((p) => !paths.some((other) => p.startsWith(other + "/")));
+}
+
+function showInFolder(e) {
+  const path = join(cwd, e.name);
+  nextSelected = base(path);
+  $("filter").value = "";
+  if (parent(path) === cwd) load();
+  else location.hash = hashFor(parent(path));
+}
+
 const urlOf = (e) => "api/file?path=" + enc(join(cwd, e.name));
 
 function open(e) {
@@ -357,7 +424,7 @@ function open(e) {
 
 async function download(files) {
   for (const e of files) {
-    el("a", { href: urlOf(e) + "&dl=1", download: e.name }).click();
+    el("a", { href: urlOf(e) + "&dl=1", download: base(e.name) }).click();
     await new Promise((r) => setTimeout(r, 300)); // browsers drop downloads started together
   }
 }
@@ -384,7 +451,7 @@ function moveTo(paths, dir) {
 }
 
 function askMove() {
-  const paths = chosen().map((e) => join(cwd, e.name));
+  const paths = chosenPaths();
   const dir = prompt("移到哪個資料夾？輸入完整路徑，例如 文件/2026；留空代表最上層", cwd);
   if (dir !== null) moveTo(paths, dir.split("/").filter(Boolean).join("/"));
 }
@@ -392,9 +459,10 @@ function askMove() {
 function remove() {
   const items = chosen();
   if (!items.length || readOnly) return;
-  const what = items.length > 1 ? "這 " + items.length + " 個項目" : "「" + items[0].name + "」";
+  const paths = chosenPaths();
+  const what = paths.length > 1 ? "這 " + paths.length + " 個項目" : "「" + base(paths[0]) + "」";
   if (!confirm("要永久刪除" + what + (items.some((e) => e.dir) ? "，以及資料夾裡的所有內容" : "") + "嗎？無法復原。")) return;
-  each(items.map((e) => join(cwd, e.name)), (p) => ["DELETE", "file?path=" + enc(p)], (n) => "已刪除 " + n + " 個項目");
+  each(paths, (p) => ["DELETE", "file?path=" + enc(p)], (n) => "已刪除 " + n + " 個項目");
 }
 
 async function mkdir() {
@@ -418,7 +486,8 @@ function rename() {
   if (selected.size !== 1 || readOnly || renaming) return;
   const node = itemNode(e.name);
   const label = node.querySelector(".name");
-  const input = el("input", { value: e.name, spellcheck: false });
+  const oldName = base(e.name);
+  const input = el("input", { value: oldName, spellcheck: false });
   input.setAttribute("aria-label", "新名稱");
   renaming = true;
   node.draggable = false;
@@ -426,7 +495,7 @@ function rename() {
   node.scrollIntoView({ block: "nearest" });
   input.focus();
   const ext = extension(e.name);
-  input.setSelectionRange(0, e.dir || !ext ? e.name.length : e.name.length - ext.length - 1);
+  input.setSelectionRange(0, e.dir || !ext ? oldName.length : oldName.length - ext.length - 1);
 
   let ended = false;
   const end = async (save) => {
@@ -435,14 +504,15 @@ function rename() {
     renaming = false;
     const name = input.value.trim();
     let problem = "";
-    if (save && name && name !== e.name) {
+    if (save && name && name !== oldName) {
       if (name.includes("/") || name === "." || name === "..") {
         problem = "名稱不能包含 /，也不能是 . 或 ..";
       } else {
         try {
-          await api("POST", "move?from=" + enc(join(cwd, e.name)) + "&to=" + enc(join(cwd, name)));
-          selected = new Set([name]);
-          anchor = cursor = name;
+          const renamed = join(parent(e.name), name);
+          await api("POST", "move?from=" + enc(join(cwd, e.name)) + "&to=" + enc(join(cwd, renamed)));
+          selected = new Set([renamed]);
+          anchor = cursor = renamed;
         } catch (err) {
           problem = err.message;
         }
@@ -463,34 +533,44 @@ function rename() {
 }
 
 // XHR because fetch cannot report upload progress.
-function put(url, file, onprogress) {
+function put(url, file, signal, onprogress) {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     xhr.open("PUT", url);
     xhr.upload.onprogress = (e) => { if (e.total) onprogress(Math.floor(e.loaded / e.total * 100)); };
     xhr.onload = () => resolve(xhr.status);
     xhr.onerror = () => reject(new Error("連線中斷"));
+    xhr.onabort = () => reject(new Error("已取消"));
+    signal.addEventListener("abort", () => xhr.abort());
     xhr.send(file);
   });
 }
 
 async function upload(files, dir = cwd) {
   if (uploading) return toast("請等目前的上傳完成");
-  uploading = true;
+  const { signal } = uploading = new AbortController();
+  // The server drops what it has of a cancelled file.
+  const progress = (text, percent) => {
+    $("upload-name").textContent = $("upload-name").title = text;
+    $("upload-progress").value = percent;
+    $("uploads").hidden = false;
+  };
   const failed = [];
   let ok = 0;
   try {
     const existing = new Set((await list(dir)).entries.map((e) => e.name));
     for (const [i, file] of files.entries()) {
+      if (signal.aborted) break;
       const replace = existing.has(file.name);
       if (replace && !confirm("「" + file.name + "」已存在，要覆蓋嗎？")) continue;
-      const label = "上傳中 " + (i + 1) + "/" + files.length + "：" + file.name + " ";
-      toast(label, true);
+      const label = "上傳中 " + (i + 1) + "/" + files.length + "：" + file.name;
+      progress(label, 0);
       try {
         const url = "api/file?path=" + enc(join(dir, file.name)) + (replace ? "&overwrite=1" : "");
-        check(await put(url, file, (p) => toast(label + p + "%", true)));
+        check(await put(url, file, signal, (percent) => progress(label, percent)));
         ok++;
       } catch (e) {
+        if (signal.aborted) break;
         failed.push(file.name + "（" + e.message + "）");
         if ($("app").hidden) break;
       }
@@ -498,11 +578,17 @@ async function upload(files, dir = cwd) {
   } catch (e) {
     failed.push(e.message);
   } finally {
-    uploading = false;
+    uploading = null;
+    $("uploads").hidden = true;
   }
+  if (signal.aborted) await new Promise((r) => setTimeout(r, 300)); // for the server to clean up
   await refresh();
-  toast("已上傳 " + ok + " 個檔案" + (failed.length ? "；失敗：" + failed.join("、") : ""));
+  let result = ok || !signal.aborted ? "已上傳 " + ok + " 個檔案" : "沒有上傳任何檔案";
+  if (signal.aborted) result = "已取消上傳，" + result;
+  toast(result + (failed.length ? "；失敗：" + failed.join("、") : ""));
 }
+
+$("upload-cancel").onclick = () => uploading?.abort();
 
 // --- menu ---
 
@@ -513,6 +599,7 @@ function showMenu(x, y) {
   const rows = [];
   if (items.length) {
     if (one) rows.push(["打開", () => open(items[0])]);
+    if (one && found) rows.push(["顯示所在資料夾", () => showInFolder(items[0])]);
     if (files.length && files.length === items.length) rows.push(["下載", () => download(files)]);
     if (!readOnly) {
       rows.push(null);
@@ -641,7 +728,7 @@ files.ondragstart = (e) => {
   const name = nameAt(e);
   if (name === undefined || readOnly || renaming) return e.preventDefault();
   if (!selected.has(name)) select(name);
-  dragged = chosen().map((x) => join(cwd, x.name));
+  dragged = chosenPaths();
   e.dataTransfer.setData("text/plain", dragged.map(base).join("\n"));
   e.dataTransfer.effectAllowed = "move";
   if (dragged.length > 1) {
@@ -935,7 +1022,7 @@ const reasons = {
   "wrong account or password": "帳號或密碼錯誤", "wrong token": "token 無效", "password too short": "密碼太短",
   "invalid account name": "帳號名稱不正確", "interrupted": "備份途中 hako 被中斷",
   "cannot move a folder into itself": "不能移到自己裡面", "not allowed on the top folder": "不能對最上層這樣做",
-  "not a regular file": "不是一般檔案",
+  "not a regular file": "不是一般檔案", "upload cancelled or cut off": "上傳取消或中斷",
   "the backup folder must not be inside HAKO_ROOT": "備份資料夾不能放在 HAKO_DATA 裡面",
 };
 function reason(text) {
@@ -1122,7 +1209,12 @@ document.querySelectorAll("#columns button").forEach((b) => {
     render();
   };
 });
-$("filter").oninput = render;
+$("filter").oninput = (e) => { if (!e.isComposing) searchSoon(); }; // not while choosing Chinese characters
+$("filter").addEventListener("compositionend", searchSoon);
+$("search-all").onclick = () => {
+  nextQuery = $("filter").value;
+  location.hash = "#/";
+};
 $("filter").onkeydown = (e) => {
   if (e.key === "ArrowDown") { e.preventDefault(); files.focus(); moveCursor(0); }
 };

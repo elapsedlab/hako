@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"io"
 	"io/fs"
@@ -68,18 +69,56 @@ func (st *store) list(p string) ([]entry, error) {
 	}
 	entries := make([]entry, 0, len(items))
 	for _, it := range items {
-		e := entry{Name: it.Name()}
-		// Stat follows symlinks but refuses those leaving the root; such
-		// entries are still listed so that they can be deleted.
-		if fi, err := st.root.Stat(path.Join(p, it.Name())); err == nil {
-			e.Dir, e.MTime = fi.IsDir(), fi.ModTime().UnixMilli()
-			if !e.Dir {
-				e.Size = fi.Size()
-			}
-		}
-		entries = append(entries, e)
+		entries = append(entries, st.entry(path.Join(p, it.Name()), it.Name()))
 	}
 	return entries, nil
+}
+
+// entry describes what is at p. Stat follows symlinks but refuses those
+// leaving the root; such entries are still listed so that they can be deleted.
+func (st *store) entry(p, name string) entry {
+	e := entry{Name: name}
+	if fi, err := st.root.Stat(p); err == nil {
+		e.Dir, e.MTime = fi.IsDir(), fi.ModTime().UnixMilli()
+		if !e.Dir {
+			e.Size = fi.Size()
+		}
+	}
+	return e
+}
+
+// search finds what has query in its name, ignoring case, in the folder p and
+// everything below it. The names it returns are paths relative to p. more
+// reports that there were matches beyond limit.
+func (st *store) search(ctx context.Context, p, query string, limit int) (found []entry, more bool, err error) {
+	top := clean(p)
+	query = strings.ToLower(query)
+	found = []entry{}
+	err = fs.WalkDir(st.root.FS(), top, func(p string, d fs.DirEntry, err error) error {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if err != nil {
+			if p == top {
+				return err
+			}
+			return nil // unreadable or just deleted
+		}
+		if p == top || !strings.Contains(strings.ToLower(path.Base(p)), query) {
+			return nil
+		}
+		if len(found) == limit {
+			more = true
+			return fs.SkipAll
+		}
+		name := p
+		if top != "." {
+			name = strings.TrimPrefix(p, top+"/")
+		}
+		found = append(found, st.entry(p, name))
+		return nil
+	})
+	return found, more, err
 }
 
 func (st *store) open(p string) (*os.File, fs.FileInfo, error) {

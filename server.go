@@ -7,6 +7,7 @@ import (
 	"embed"
 	"encoding/json"
 	"errors"
+	"io"
 	"io/fs"
 	"log"
 	"mime"
@@ -112,10 +113,11 @@ func (s *server) handler() http.Handler {
 	mux.HandleFunc("POST /api/login", s.login)
 	mux.HandleFunc("POST /api/logout", s.auth(s.logout))
 	mux.HandleFunc("GET /api/list", s.auth(s.list))
+	mux.HandleFunc("GET /api/search", s.auth(s.search))
 	mux.HandleFunc("GET /api/storage", s.auth(s.storage))
 	mux.HandleFunc("GET /api/file", s.auth(s.download))
 	mux.HandleFunc("PUT /api/file", s.auth(func(w http.ResponseWriter, r *http.Request, a *access) {
-		reply(w, http.StatusCreated, s.writeFile(r, a, query(r, "path"), r.Body, query(r, "overwrite") == "1"))
+		reply(w, http.StatusCreated, s.writeFile(r, a, query(r, "path"), uploadBody{r.Body}, query(r, "overwrite") == "1"))
 	}))
 	mux.HandleFunc("DELETE /api/file", s.auth(func(w http.ResponseWriter, r *http.Request, a *access) {
 		reply(w, http.StatusNoContent, s.removeFile(r, a, query(r, "path")))
@@ -155,11 +157,25 @@ func (s *server) handler() http.Handler {
 	return http.NewCrossOriginProtection().Handler(secured)
 }
 
+// uploadBody tells an upload that was cancelled or cut off from a disk error.
+type uploadBody struct{ io.Reader }
+
+func (b uploadBody) Read(p []byte) (int, error) {
+	n, err := b.Reader.Read(p)
+	if err != nil && err != io.EOF {
+		err = errCutOff
+	}
+	return n, err
+}
+
 func query(r *http.Request, key string) string { return r.URL.Query().Get(key) }
 
 // --- errors ---
 
-var errBinary = errors.New("not a text file")
+var (
+	errBinary = errors.New("not a text file")
+	errCutOff = errors.New("upload cancelled or cut off")
+)
 
 func status(err error) int {
 	switch {
@@ -174,7 +190,7 @@ func status(err error) int {
 		errors.Is(err, errBinary), errors.Is(err, errOldWord), errors.Is(err, errBadWord), errors.Is(err, errBigInput),
 		errors.Is(err, errBadPDF), errors.Is(err, errLocked), errors.Is(err, errNoText),
 		errors.Is(err, errBadName), errors.Is(err, errBadPassword),
-		errors.Is(err, errBadPassphrase):
+		errors.Is(err, errBadPassphrase), errors.Is(err, errCutOff):
 		return http.StatusBadRequest
 	}
 	return http.StatusInternalServerError
@@ -362,6 +378,20 @@ func (s *server) list(w http.ResponseWriter, r *http.Request, a *access) {
 	writeJSON(w, map[string]any{
 		"user": a.Name, "admin": a.admin, "readOnly": a.store.readOnly, "entries": entries,
 	})
+}
+
+// maxMatches is how many search results the web page gets.
+const maxMatches = 500
+
+func (s *server) search(w http.ResponseWriter, r *http.Request, a *access) {
+	found, more, err := a.store.search(r.Context(), query(r, "path"), query(r, "q"), maxMatches)
+	if err != nil {
+		if r.Context().Err() == nil { // else the page has already asked for something newer
+			fail(w, err)
+		}
+		return
+	}
+	writeJSON(w, map[string]any{"entries": found, "more": more})
 }
 
 func (s *server) storage(w http.ResponseWriter, r *http.Request, a *access) {

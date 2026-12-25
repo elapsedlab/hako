@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
 	"log"
 	"net/http"
 	"path"
@@ -372,8 +371,6 @@ func mcpRead(s *server, r *http.Request, a *access, in *mcpArgs) (string, error)
 }
 
 func mcpSearch(_ *server, r *http.Request, a *access, in *mcpArgs) (string, error) {
-	ctx := r.Context()
-	query := strings.ToLower(in.Query)
 	type match struct {
 		Path string `json:"path"`
 		Dir  bool   `json:"dir"`
@@ -382,25 +379,10 @@ func mcpSearch(_ *server, r *http.Request, a *access, in *mcpArgs) (string, erro
 		Matches   []match `json:"matches"`
 		Truncated bool    `json:"truncated"`
 	}{Matches: []match{}}
-	top := clean(in.Path)
-	err := fs.WalkDir(a.store.root.FS(), top, func(p string, d fs.DirEntry, err error) error {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		if err != nil {
-			if p == top {
-				return err
-			}
-			return nil
-		}
-		if p != top && strings.Contains(strings.ToLower(path.Base(p)), query) {
-			if len(out.Matches) == mcpMaxMatches {
-				out.Truncated = true
-				return fs.SkipAll
-			}
-			out.Matches = append(out.Matches, match{p, d.IsDir()})
-		}
-		return nil
-	})
+	found, more, err := a.store.search(r.Context(), in.Path, in.Query, mcpMaxMatches)
+	for _, e := range found {
+		out.Matches = append(out.Matches, match{path.Join(clean(in.Path), e.Name), e.Dir})
+	}
+	out.Truncated = more
 	return toJSON(out), err
 }

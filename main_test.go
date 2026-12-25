@@ -249,6 +249,9 @@ func TestInterruptedUpload(t *testing.T) {
 	if left, _ := os.ReadDir(c.dir); len(left) != 1 {
 		t.Fatalf("left over: %v", left)
 	}
+	if log := c.want(200, "GET", "/api/audit", ""); !strings.Contains(log, errCutOff.Error()) {
+		t.Fatalf("not in the audit log: %s", log)
+	}
 }
 
 func TestReadOnly(t *testing.T) {
@@ -260,4 +263,49 @@ func TestReadOnly(t *testing.T) {
 	c.want(403, "DELETE", "/api/file?path=a", "")
 	c.want(403, "POST", "/api/mkdir?path=d", "")
 	c.want(403, "POST", "/api/move?from=a&to=b", "")
+}
+
+func TestSearch(t *testing.T) {
+	admin := setup(t)
+	admin.create(accountView{Name: "amy", Home: "people/amy", Password: "amy-password"})
+	amy := admin.login("amy", "amy-password")
+	admin.want(201, "POST", "/api/mkdir?path=people/amy/Report", "")
+	admin.put("report-secret.txt", "x")
+	admin.put("people/amy/Report/a.txt", "x")
+	admin.put("people/amy/Report/my report.txt", "hello")
+	os.Symlink("../../report-secret.txt", filepath.Join(admin.dir, "people/amy/link"))
+
+	search := func(c *client, url string) string {
+		t.Helper()
+		var out struct {
+			Entries []entry
+			More    bool
+		}
+		if err := json.Unmarshal([]byte(c.want(200, "GET", url, "")), &out); err != nil {
+			t.Fatal(err)
+		}
+		names := []string{}
+		for _, e := range out.Entries {
+			names = append(names, e.Name)
+		}
+		return strings.Join(names, "|")
+	}
+	for _, c := range []struct {
+		who       *client
+		url, want string
+	}{
+		{amy, "/api/search?q=REPORT", "Report|Report/my report.txt"},
+		{amy, "/api/search?q=report&path=Report", "my report.txt"},
+		{amy, "/api/search?q=secret", ""},
+		{amy, "/api/search?q=secret&path=../..", ""},
+		{admin, "/api/search?q=secret", "report-secret.txt"},
+		{admin, "/api/search?q=my+report&path=people", "amy/Report/my report.txt"},
+	} {
+		if got := search(c.who, c.url); got != c.want {
+			t.Errorf("%s as %s: got %q, want %q", c.url, map[bool]string{true: "admin", false: "amy"}[c.who == admin], got, c.want)
+		}
+	}
+	amy.want(404, "GET", "/api/search?q=x&path=missing", "")
+	admin.cookie = nil
+	admin.want(401, "GET", "/api/search?q=x", "")
 }

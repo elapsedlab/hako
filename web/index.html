@@ -76,9 +76,13 @@
         <button id="mkdir" class="tool write" aria-label="新增資料夾" title="新增資料夾"><svg class="line"><use href="#i-new"/></svg></button>
         <button id="more" class="tool" aria-label="更多動作" title="更多動作" aria-haspopup="menu"><svg class="line"><use href="#i-more"/></svg></button>
       </div>
-      <input id="filter" type="search" placeholder="篩選" aria-label="篩選這個資料夾裡的名稱">
+      <input id="filter" type="search" placeholder="搜尋檔案" aria-label="搜尋這個資料夾和子資料夾裡的檔案名稱">
       <input id="picker" type="file" multiple hidden>
     </header>
+    <div id="found" hidden>
+      <span id="found-text" role="status"></span>
+      <button id="search-all">改搜尋所有檔案</button>
+    </div>
     <div id="columns">
       <button data-sort="name">名稱</button>
       <button data-sort="mtime">修改日期</button>
@@ -92,6 +96,11 @@
     </div>
   </main>
   <div id="menu" role="menu" hidden></div>
+</div>
+<div id="uploads" role="group" aria-label="上傳" hidden>
+  <span id="upload-name"></span>
+  <button id="upload-cancel">取消上傳</button>
+  <progress id="upload-progress" max="100" aria-label="上傳進度"></progress>
 </div>
 <p id="toast" role="status" hidden></p>
 
