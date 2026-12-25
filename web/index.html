@@ -193,57 +193,56 @@
 </dialog>
 
 <dialog id="audit" aria-labelledby="audit-title">
-  <h2 id="audit-title">操作紀錄</h2>
-  <form id="audit-form">
-    <label>時間
-      <select id="audit-range">
-        <option value="">全部</option>
-        <option value="1">最近 1 小時</option>
-        <option value="24">最近 24 小時</option>
-        <option value="168">最近 7 天</option>
-        <option value="720">最近 30 天</option>
-        <option value="custom">自訂…</option>
-      </select>
-    </label>
-    <label>帳號 <input id="audit-user" list="audit-users" placeholder="全部" autocomplete="off" autocapitalize="none" spellcheck="false"></label>
-    <datalist id="audit-users"></datalist>
-    <label>動作 <select id="audit-kind"><option value="">全部</option></select></label>
-    <label>來源 <select id="audit-via"><option value="">全部</option></select></label>
-    <span id="audit-custom" hidden>
-      <label>從 <input id="audit-from" type="datetime-local"></label>
-      <label>到 <input id="audit-to" type="datetime-local"></label>
-    </span>
-    <label id="audit-sort-row">排序
-      <select id="audit-sort">
-        <option value="time desc">時間：新到舊</option>
-        <option value="time asc">時間：舊到新</option>
-        <option value="user asc">帳號：A 到 Z</option>
-        <option value="user desc">帳號：Z 到 A</option>
-        <option value="action asc">動作</option>
-        <option value="action desc">動作（反向）</option>
-        <option value="target asc">對象：A 到 Z</option>
-        <option value="target desc">對象：Z 到 A</option>
-      </select>
-    </label>
-    <input id="audit-text" type="search" placeholder="搜尋路徑、帳號或 IP" aria-label="搜尋路徑、帳號或 IP">
-    <label><input id="audit-failed" type="checkbox"> 只看失敗</label>
-    <button>重新整理</button>
-    <button id="audit-clear" type="button">清除條件</button>
-  </form>
-  <div id="audit-scroll" tabindex="0" aria-label="紀錄">
-    <table>
-      <thead><tr>
-        <th><button data-sort="time">時間</button></th>
-        <th><button data-sort="user">帳號</button></th>
-        <th><button data-sort="action">動作</button></th>
-        <th><button data-sort="target">對象</button></th>
-      </tr></thead>
-      <tbody id="audit-rows"></tbody>
-    </table>
-    <button id="audit-more" hidden>載入更多</button>
+  <div class="bar">
+    <h2 id="audit-title">操作紀錄</h2>
+    <button id="audit-back" hidden>回到上一個條件</button>
+    <button id="audit-refresh">重新整理</button>
+    <button id="audit-close" class="tool" aria-label="關閉"><svg class="line"><use href="#i-close"/></svg></button>
   </div>
-  <p id="audit-status" role="status"></p>
-  <button id="audit-close">關閉</button>
+  <form id="audit-form">
+    <input id="audit-text" type="search" placeholder="搜尋路徑、帳號或 IP" aria-label="搜尋路徑、帳號或 IP">
+    <select id="audit-range" aria-label="時間範圍">
+      <option value="1">最近 1 小時</option>
+      <option value="24">最近 24 小時</option>
+      <option value="168">最近 7 天</option>
+      <option value="720">最近 30 天</option>
+      <option value="">全部時間</option>
+      <option value="custom">自訂時間</option>
+    </select>
+    <span id="audit-custom" hidden>
+      <label>從 <input id="audit-from" type="datetime-local" step="1"></label>
+      <label>到 <input id="audit-to" type="datetime-local" step="1"></label>
+    </span>
+    <button id="audit-filter" type="button" aria-expanded="false" aria-controls="audit-facets">篩選</button>
+  </form>
+  <div id="audit-chips"></div>
+  <div id="audit-body">
+    <aside id="audit-facets" aria-label="篩選"></aside>
+    <section id="audit-results">
+      <figure id="audit-figure" aria-labelledby="audit-total">
+        <figcaption>
+          <strong id="audit-total" role="status"></strong>
+          <span id="audit-readout"></span>
+        </figcaption>
+        <div id="audit-chart"></div>
+        <div id="audit-axis" aria-hidden="true"></div>
+      </figure>
+      <div id="audit-scroll" tabindex="0" aria-label="紀錄">
+        <table>
+          <thead><tr>
+            <th><button data-sort="time">時間</button></th>
+            <th><button data-sort="user">帳號</button></th>
+            <th><button data-sort="action">動作</button></th>
+            <th><button data-sort="target">對象</button></th>
+            <th><button data-sort="ip">來源</button></th>
+          </tr></thead>
+          <tbody id="audit-rows"></tbody>
+        </table>
+        <div id="audit-empty" hidden></div>
+        <button id="audit-more" hidden>載入更多</button>
+      </div>
+    </section>
+  </div>
 </dialog>
 </body>
 </html>

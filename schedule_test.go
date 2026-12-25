@@ -75,7 +75,7 @@ func TestAutoBackup(t *testing.T) {
 	if n, err := restoreBackup(f, root, acc, testPassphrase); err != nil || n != 1 {
 		t.Errorf("restored %d, %v", n, err)
 	}
-	if got := brief(c.audit("kind=backup").Events); got != " system backup.auto | "+made+"\n" {
+	if got := brief(c.audit("action=backup").Events); got != " system backup.auto | "+made+"\n" {
 		t.Error(got)
 	}
 
@@ -112,7 +112,7 @@ func TestAutoBackupFailure(t *testing.T) {
 	if last.Error == "" || !last.OK.IsZero() {
 		t.Errorf("%+v", last)
 	}
-	if e := c.audit("kind=backup&failed=1").Events; len(e) != 1 {
+	if e := c.audit("action=backup&result=failed").Events; len(e) != 1 {
 		t.Errorf("events %v", e)
 	}
 	if next := c.s.schedule.next(time.Now()); !next.Equal(last.Started.Add(autoRetry)) {

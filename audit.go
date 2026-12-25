@@ -164,35 +164,93 @@ func (l *audit) name(i int) string {
 	return l.file + "." + strconv.Itoa(i)
 }
 
+// auditFields are what events can be filtered by. All but the last are also
+// counted by value.
+var auditFields = []string{"result", "action", "user", "via", "ip", "target"}
+
+const (
+	fieldResult = iota
+	fieldAction
+	fieldUser
+	fieldVia
+	fieldIP
+	fieldTarget
+)
+
+func (e *event) field(i int) string {
+	switch i {
+	case fieldResult:
+		if e.Error != "" {
+			return "failed"
+		}
+		return "ok"
+	case fieldAction:
+		return e.Action
+	case fieldUser:
+		return e.User
+	case fieldVia:
+		return e.Via
+	case fieldIP:
+		return e.IP
+	}
+	return e.Target
+}
+
+// auditChoice is what is wanted of one field.
+type auditChoice struct {
+	only []string // one of these; empty = any
+	not  []string // none of these
+}
+
+// has reports whether one of the values is that of the event. An action is
+// also found by its first part, and a moved file by its new path.
+func (e *event) has(i int, values []string) bool {
+	return slices.ContainsFunc(values, func(v string) bool {
+		return e.field(i) == v || i == fieldTarget && v != "" && e.To == v ||
+			i == fieldAction && strings.HasPrefix(e.Action, v+".")
+	})
+}
+
+func (c *auditChoice) match(e *event, i int) bool {
+	return (len(c.only) == 0 || e.has(i, c.only)) && (len(c.not) == 0 || !e.has(i, c.not))
+}
+
 // auditFilter chooses events. Empty fields match everything.
 type auditFilter struct {
-	kind     string // an action, or its first part
-	user     string
-	via      string
+	fields   [fieldTarget + 1]auditChoice
 	text     string // in the account, path or address
 	from, to time.Time
-	failed   bool
 
-	sort string // user, action or target; anything else is by time
+	sort string // user, action, target or ip; anything else is by time
 	desc bool
 
 	// The last event of the page before: only what comes after it is found.
 	// Its sort value is given too, as the event itself may be gone by then.
 	after      time.Time
 	afterValue string
+
+	zone time.Duration // offset from UTC, so that a day in the chart is one there
 }
 
-func (f *auditFilter) match(e *event) bool {
-	switch {
-	case f.kind != "" && e.Action != f.kind && !strings.HasPrefix(e.Action, f.kind+"."),
-		f.user != "" && e.User != f.user,
-		f.via != "" && e.Via != f.via,
-		f.failed && e.Error == "",
-		!f.from.IsZero() && e.Time.Before(f.from),
-		!f.to.IsZero() && !e.Time.Before(f.to):
-		return false
+// match reports whether the event is wanted. If a single field speaks against
+// it, that is returned as well, otherwise -1.
+func (f *auditFilter) match(e *event) (ok bool, against int) {
+	if !f.from.IsZero() && e.Time.Before(f.from) || !f.to.IsZero() && !e.Time.Before(f.to) {
+		return false, -1
 	}
-	return f.text == "" || strings.Contains(strings.ToLower(e.User+"\n"+e.Target+"\n"+e.To+"\n"+e.IP), strings.ToLower(f.text))
+	if f.text != "" && !strings.Contains(strings.ToLower(e.User+"\n"+e.Target+"\n"+e.To+"\n"+e.IP), strings.ToLower(f.text)) {
+		return false, -1
+	}
+	against = -1
+	for i := range f.fields {
+		if !f.fields[i].match(e, i) {
+			if against >= 0 {
+				return false, -1
+			}
+			against = i
+		}
+	}
+	return against < 0, against
 }
 
 func (f *auditFilter) value(e *event) string {
@@ -203,6 +261,8 @@ func (f *auditFilter) value(e *event) string {
 		return e.Action
 	case "target":
 		return e.Target
+	case "ip":
+		return e.IP
 	}
 	return ""
 }
@@ -212,8 +272,7 @@ func (f *auditFilter) value(e *event) string {
 func (f *auditFilter) compare(a, b *event) int { return f.compareValue(a, f.value(b), b.Time) }
 
 func (f *auditFilter) compareValue(a *event, value string, at time.Time) int {
-	switch f.sort {
-	case "user", "action", "target":
+	if f.sort == "user" || f.sort == "action" || f.sort == "target" || f.sort == "ip" {
 		c := strings.Compare(f.value(a), value)
 		if f.desc {
 			c = -c
@@ -226,54 +285,182 @@ func (f *auditFilter) compareValue(a *event, value string, at time.Time) int {
 	return a.Time.Compare(at)
 }
 
-// find returns a page of events and whether there are more. It reads the
-// whole log but holds only the page: the most there can be, 60 MB, takes about half a second.
-func (l *audit) find(ctx context.Context, filter auditFilter) (page []event, more bool, err error) {
-	page = []event{}
-	if l.file == "" {
-		return
+type valueCount struct {
+	Value string `json:"value"`
+	Count int    `json:"count"`
+}
+
+type auditResult struct {
+	Events []event `json:"events"`
+	More   bool    `json:"more"`
+
+	// These describe all events found. They come with the first page only.
+	Total int `json:"total"`
+	// Facets has the most frequent values of each field. What is chosen in a
+	// field does not narrow its own values, so that others can be added.
+	Facets map[string][]valueCount `json:"facets,omitempty"`
+	Chart  *auditChart             `json:"chart,omitempty"`
+}
+
+// auditChart counts events over time.
+type auditChart struct {
+	Start  int64 `json:"start"` // Unix milliseconds
+	Step   int64 `json:"step"`  // milliseconds
+	OK     []int `json:"ok"`
+	Failed []int `json:"failed"`
+}
+
+const (
+	auditBars   = 60 // most in a chart
+	auditValues = 50 // most of a field
+)
+
+func newChart(from, to time.Time, zone time.Duration) *auditChart {
+	const day = 24 * time.Hour
+	step := time.Second
+	for _, s := range []time.Duration{5 * time.Second, 15 * time.Second, time.Minute, 5 * time.Minute, 15 * time.Minute,
+		30 * time.Minute, time.Hour, 3 * time.Hour, 6 * time.Hour, 12 * time.Hour, day, 2 * day, 7 * day} {
+		if to.Sub(from) > (auditBars-1)*step {
+			step = s
+		}
 	}
-	// Open all files at once: the names change when a new file is started.
-	var files []*os.File
+	for to.Sub(from) > (auditBars-1)*step {
+		step *= 2
+	}
+	ms, off := step.Milliseconds(), zone.Milliseconds()
+	local := from.UnixMilli() + off
+	start := local - (local%ms+ms)%ms - off
+	n := max((to.UnixMilli()-start+ms-1)/ms, 1)
+	return &auditChart{Start: start, Step: ms, OK: make([]int, n), Failed: make([]int, n)}
+}
+
+func (c *auditChart) add(e *event) {
+	i := (e.Time.UnixMilli() - c.Start) / c.Step
+	if i < 0 || i >= int64(len(c.OK)) {
+		return // only if the clock was changed
+	}
+	if e.Error != "" {
+		c.Failed[i]++
+	} else {
+		c.OK[i]++
+	}
+}
+
+// open returns the files of the log, newest first. They are opened together,
+// as the names change when a new file is started.
+func (l *audit) open() (files []*os.File, err error) {
 	l.mu.Lock()
+	defer l.mu.Unlock()
 	for i := 0; i <= auditKeep; i++ {
 		f, err := os.Open(l.name(i))
 		if errors.Is(err, fs.ErrNotExist) {
 			continue
 		} else if err != nil {
-			l.mu.Unlock()
-			return nil, false, err
+			closeAll(files)
+			return nil, err
 		}
-		defer f.Close()
 		files = append(files, f)
 	}
-	l.mu.Unlock()
+	return files, nil
+}
 
+func closeAll(files []*os.File) {
+	for _, f := range files {
+		f.Close()
+	}
+}
+
+// oldest returns the time of the first event in the log.
+func oldest(files []*os.File) time.Time {
+	var e event
+	if len(files) > 0 {
+		f := files[len(files)-1]
+		json.NewDecoder(io.NewSectionReader(f, 0, 1<<20)).Decode(&e)
+	}
+	return e.Time
+}
+
+// find returns a page of events, and for the first page a summary of all. It
+// reads the whole log but holds only the page: the most there can be, 60 MB,
+// takes less than a second.
+func (l *audit) find(ctx context.Context, filter auditFilter) (*auditResult, error) {
+	res := &auditResult{Events: []event{}}
+	if l.file == "" {
+		return res, nil
+	}
+	files, err := l.open()
+	if err != nil {
+		return nil, err
+	}
+	defer closeAll(files)
+
+	first := filter.after.IsZero()
+	var counts [fieldTarget]map[string]int
+	if first {
+		for i := range counts {
+			counts[i] = map[string]int{}
+		}
+		from, to := filter.from, filter.to
+		if from.IsZero() {
+			from = oldest(files)
+		}
+		if to.IsZero() {
+			to = time.Now().Add(time.Second)
+		}
+		if !from.IsZero() && from.Before(to) {
+			res.Chart = newChart(from, to, filter.zone)
+		}
+	}
+	visit := func(e *event) {
+		ok, against := filter.match(e)
+		if first && (ok || against >= 0) {
+			for i := range counts {
+				if ok || against == i {
+					counts[i][e.field(i)]++
+				}
+			}
+		}
+		if !ok || !first && filter.compareValue(e, filter.afterValue, filter.after) <= 0 {
+			return
+		}
+		res.Total++
+		if res.Chart != nil {
+			res.Chart.add(e)
+		}
+		i, _ := slices.BinarySearchFunc(res.Events, e, func(a event, b *event) int { return filter.compare(&a, b) })
+		if i < auditPage {
+			res.Events = slices.Insert(res.Events, i, *e)
+		}
+		if res.Total > auditPage {
+			res.Events, res.More = res.Events[:auditPage], true
+		}
+	}
 	for _, f := range files {
 		err := linesBackward(f, func(line []byte) bool {
 			var e event
-			if ctx.Err() != nil || json.Unmarshal(line, &e) != nil {
-				return ctx.Err() == nil
+			if json.Unmarshal(line, &e) == nil {
+				visit(&e)
 			}
-			if !filter.match(&e) || !filter.after.IsZero() && filter.compareValue(&e, filter.afterValue, filter.after) <= 0 {
-				return true
-			}
-			i, _ := slices.BinarySearchFunc(page, &e, func(a event, b *event) int { return filter.compare(&a, b) })
-			if i == auditPage {
-				more = true
-				return true
-			}
-			page = slices.Insert(page, i, e)
-			if len(page) > auditPage {
-				page, more = page[:auditPage], true
-			}
-			return true
+			return ctx.Err() == nil
 		})
 		if err = errors.Join(err, ctx.Err()); err != nil {
-			return nil, false, err
+			return nil, err
 		}
 	}
-	return page, more, nil
+	if first {
+		res.Facets = map[string][]valueCount{}
+		for i, values := range counts {
+			list := []valueCount{}
+			for v, n := range values {
+				list = append(list, valueCount{v, n})
+			}
+			slices.SortFunc(list, func(a, b valueCount) int {
+				return cmp.Or(cmp.Compare(b.Count, a.Count), strings.Compare(a.Value, b.Value))
+			})
+			res.Facets[auditFields[i]] = list[:min(len(list), auditValues)]
+		}
+	}
+	return res, nil
 }
 
 // linesBackward calls yield for every line, last one first, until it returns
@@ -375,14 +562,18 @@ func (s *server) removeFile(r *http.Request, a *access, p string) error {
 	return err
 }
 
+// auditList takes a field's name for each value wanted and "not." with the
+// name for each one not wanted.
 func (s *server) auditList(w http.ResponseWriter, r *http.Request, _ *access) {
+	q := r.URL.Query()
 	f := auditFilter{
-		kind: query(r, "kind"), user: query(r, "user"), via: query(r, "via"), text: query(r, "text"),
-		failed: query(r, "failed") == "1",
-		sort:   query(r, "sort"), desc: query(r, "order") != "asc", afterValue: query(r, "afterValue"),
+		text: q.Get("text"), sort: q.Get("sort"), desc: q.Get("order") != "asc", afterValue: q.Get("afterValue"),
+	}
+	for i, name := range auditFields {
+		f.fields[i] = auditChoice{only: q[name], not: q["not."+name]}
 	}
 	for key, t := range map[string]*time.Time{"from": &f.from, "to": &f.to, "after": &f.after} {
-		if v := query(r, key); v != "" {
+		if v := q.Get(key); v != "" {
 			var err error
 			if *t, err = time.Parse(time.RFC3339Nano, v); err != nil {
 				http.Error(w, "bad request", http.StatusBadRequest)
@@ -390,10 +581,13 @@ func (s *server) auditList(w http.ResponseWriter, r *http.Request, _ *access) {
 			}
 		}
 	}
-	events, more, err := s.audit.find(r.Context(), f)
+	if minutes, err := strconv.Atoi(q.Get("zone")); err == nil && max(minutes, -minutes) <= 24*60 {
+		f.zone = time.Duration(minutes) * time.Minute
+	}
+	res, err := s.audit.find(r.Context(), f)
 	if err != nil {
 		fail(w, err)
 		return
 	}
-	writeJSON(w, map[string]any{"events": events, "more": more})
+	writeJSON(w, res)
 }

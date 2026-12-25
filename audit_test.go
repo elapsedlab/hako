@@ -9,11 +9,15 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 type auditReply struct {
 	Events []event
 	More   bool
+	Total  int
+	Facets map[string][]valueCount
+	Chart  *auditChart
 }
 
 func (c *client) audit(query string) auditReply {
@@ -95,7 +99,7 @@ admin web session.login
 	if got := brief(c.audit("").Events); got != want {
 		t.Errorf("got:\n%s\nwant:\n%s", got, want)
 	}
-	if got := brief(c.audit("kind=file&failed=1&text=TEAM").Events); got != "amy web file.delete | team/y | read-only account\n" {
+	if got := brief(c.audit("action=file&result=failed&text=TEAM").Events); got != "amy web file.delete | team/y | read-only account\n" {
 		t.Errorf("filter: %s", got)
 	}
 	b, _ := os.ReadFile(c.s.audit.file)
@@ -115,7 +119,7 @@ func TestAuditCountsPartsAsOneRead(t *testing.T) {
 	for _, part := range []string{"bytes=0-9", "bytes=10-19", "bytes=50-"} {
 		c.want(206, "GET", "/api/file?path=v.mp4", "", "Range", part)
 	}
-	if n := len(c.audit("kind=file").Events); n != 1 {
+	if n := len(c.audit("action=file").Events); n != 1 {
 		t.Errorf("%d events", n)
 	}
 }
@@ -134,7 +138,7 @@ func TestAuditPagesAcrossFiles(t *testing.T) {
 	}
 	next, query := 649, ""
 	for {
-		page := c.audit("kind=file" + query)
+		page := c.audit("action=file" + query)
 		for _, e := range page.Events {
 			if want := fmt.Sprintf("長檔名-%03d", next); e.Target != want {
 				t.Fatalf("got %s, want %s", e.Target, want)
@@ -171,9 +175,13 @@ func TestAuditLimitsFailuresWithoutAccount(t *testing.T) {
 	}
 	l.add(event{User: "admin", Action: "session.login"})
 	l.endBurst("session.login")
-	events, _, err := l.find(context.Background(), auditFilter{desc: true})
-	if err != nil || len(events) != auditBurst+2 || events[0].Count != 500-auditBurst {
-		t.Fatalf("%d events, %v", len(events), err)
+	res, err := l.find(context.Background(), auditFilter{desc: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	events := res.Events
+	if len(events) != auditBurst+2 || events[0].Count != 500-auditBurst {
+		t.Fatalf("%d events", len(events))
 	}
 	if n := len(events[2].User); n > auditMaxField+3 {
 		t.Errorf("name of %d bytes", n)
@@ -212,7 +220,7 @@ func TestAuditSortsAndFilters(t *testing.T) {
 		"sort=user&order=asc":    func(a, b event) bool { return a.User < b.User || a.User == b.User && a.Time.After(b.Time) },
 		"sort=user&order=desc":   func(a, b event) bool { return a.User > b.User || a.User == b.User && a.Time.After(b.Time) },
 	} {
-		got := all("kind=file&" + query)
+		got := all("action=file&" + query)
 		if len(got) != 330 {
 			t.Errorf("%s: %d events", query, len(got))
 		}
@@ -224,12 +232,12 @@ func TestAuditSortsAndFilters(t *testing.T) {
 		}
 	}
 
-	byTime := all("kind=file&order=asc")
+	byTime := all("action=file&order=asc")
 	at := func(i int) string { return url.QueryEscape(lastTime(byTime[i : i+1])) }
 	for query, want := range map[string]int{
-		"user=amy": 110, "user=am": 0, "via=mcp&kind=file": 165, "kind=file.delete": 165, "kind=file.del": 0,
-		"kind=file&from=" + at(10): 320, "kind=file&to=" + at(10): 10, "from=" + at(10) + "&to=" + at(20): 10,
-		"user=bob&via=web&kind=file.view&text=P0": len(slices.DeleteFunc(slices.Clone(byTime), func(e event) bool {
+		"user=amy": 110, "user=am": 0, "via=mcp&action=file": 165, "action=file.delete": 165, "action=file.del": 0,
+		"action=file&from=" + at(10): 320, "action=file&to=" + at(10): 10, "from=" + at(10) + "&to=" + at(20): 10,
+		"user=bob&via=web&action=file.view&text=P0": len(slices.DeleteFunc(slices.Clone(byTime), func(e event) bool {
 			return e.User != "bob" || e.Via != "web" || !strings.HasPrefix(e.Target, "p0")
 		})),
 	} {
@@ -240,6 +248,80 @@ func TestAuditSortsAndFilters(t *testing.T) {
 	c.want(400, "GET", "/api/audit?from=yesterday", "")
 }
 
+func TestAuditSummary(t *testing.T) {
+	c := setup(t)
+	l := c.s.audit
+	os.Remove(l.file)
+	for i := range 300 {
+		e := event{User: []string{"amy", "bob", "chi"}[i%3], Via: "web", IP: "10.0.0.1", Action: "file.view", Target: "a"}
+		if i%10 == 0 {
+			e.Action, e.Error = "file.move", "not found"
+			e.To = "b"
+		}
+		l.add(e)
+	}
+	facet := func(r auditReply, name string) string { return fmt.Sprint(r.Facets[name]) }
+	sum := func(r auditReply) (ok, failed int) {
+		for i := range r.Chart.OK {
+			ok, failed = ok+r.Chart.OK[i], failed+r.Chart.Failed[i]
+		}
+		return
+	}
+	r := c.audit("")
+	if ok, failed := sum(r); r.Total != 300 || !r.More || ok != 270 || failed != 30 {
+		t.Errorf("total %d, chart %d and %d", r.Total, ok, failed)
+	}
+	if s := facet(r, "result"); s != "[{ok 270} {failed 30}]" {
+		t.Error(s)
+	}
+	// The choice narrows the other fields but not its own.
+	r = c.audit("user=amy&user=bob&result=failed")
+	if ok, failed := sum(r); r.Total != 20 || ok != 0 || failed != 20 {
+		t.Errorf("total %d, chart %d and %d", r.Total, ok, failed)
+	}
+	for name, want := range map[string]string{
+		"user": "[{amy 10} {bob 10} {chi 10}]", "result": "[{ok 180} {failed 20}]", "action": "[{file.move 20}]",
+	} {
+		if s := facet(r, name); s != want {
+			t.Errorf("%s: %s", name, s)
+		}
+	}
+	for query, want := range map[string]int{
+		"not.user=amy": 200, "not.user=amy&not.user=bob": 100, "not.action=file": 0, "not.result=failed&user=amy": 90,
+		"target=b": 30, "target=a": 300, "user=": 0, "ip=10.0.0.1&via=mcp": 0,
+	} {
+		if r := c.audit(query); r.Total != want {
+			t.Errorf("%s: %d events, want %d", query, r.Total, want)
+		}
+	}
+	if r := c.audit("after=" + url.QueryEscape(lastTime(r.Events))); r.Chart != nil || r.Facets != nil {
+		t.Error("summary on a later page")
+	}
+}
+
+func TestAuditChart(t *testing.T) {
+	zone := 8 * time.Hour
+	at := time.Date(2026, 5, 2, 10, 20, 0, 0, time.FixedZone("", int(zone.Seconds())))
+	for _, x := range []struct {
+		length, step time.Duration
+		start        string
+	}{
+		{time.Minute, 5 * time.Second, "2026-05-02T10:20:00+08:00"},
+		{time.Hour, 5 * time.Minute, "2026-05-02T10:20:00+08:00"},
+		{24 * time.Hour, 30 * time.Minute, "2026-05-02T10:00:00+08:00"},
+		{30 * 24 * time.Hour, 24 * time.Hour, "2026-05-02T00:00:00+08:00"},
+		{100 * 365 * 24 * time.Hour, 0, ""},
+	} {
+		c := newChart(at, at.Add(x.length), zone)
+		if len(c.OK) > auditBars+1 || c.Start+int64(len(c.OK))*c.Step < at.Add(x.length).UnixMilli() {
+			t.Errorf("%v: %d bars", x.length, len(c.OK))
+		}
+		if start := time.UnixMilli(c.Start).In(at.Location()).Format(time.RFC3339); x.step != 0 && (c.Step != x.step.Milliseconds() || start != x.start) {
+			t.Errorf("%v: step %v from %s", x.length, time.Duration(c.Step)*time.Millisecond, start)
+		}
+	}
+}
+
 func BenchmarkAuditFind(b *testing.B) {
 	l := newAudit(b.TempDir())
 	for i := range 400_000 { // fills all files
@@ -247,7 +329,7 @@ func BenchmarkAuditFind(b *testing.B) {
 	}
 	b.ReportAllocs()
 	for b.Loop() {
-		if _, _, err := l.find(context.Background(), auditFilter{sort: "target"}); err != nil {
+		if _, err := l.find(context.Background(), auditFilter{sort: "target"}); err != nil {
 			b.Fatal(err)
 		}
 	}

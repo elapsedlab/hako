@@ -1090,105 +1090,390 @@ const actions = {
   "backup.download": "下載備份", "backup.auto": "自動備份", "backup.backup": "指令備份", "backup.restore": "還原備份",
 };
 const vias = { web: "網頁", api: "API", mcp: "MCP", command: "指令", system: "系統" };
-const auditTime = new Intl.DateTimeFormat("zh-TW", { dateStyle: "short", timeStyle: "medium", hour12: false });
-let auditQuery = {};   // of the rows shown
-let auditLast = null;  // the last row shown
+const results = { ok: "成功", failed: "失敗" };
+const kindGroups = { session: "登入", file: "檔案", account: "帳號管理", backup: "備份" };
+
+// The fields to filter by, with how their values are shown.
+const auditFields = {
+  result: { label: "結果", show: (v) => results[v] || v },
+  action: { label: "動作", show: (v) => (kindGroups[v] ? "所有" + kindGroups[v] + "動作" : actions[v] || v) },
+  user: { label: "帳號", show: (v) => v || "（無帳號）" },
+  via: { label: "來源", show: (v) => vias[v] || v },
+  ip: { label: "IP", show: (v) => v || "（無 IP）" },
+  target: { label: "對象", show: (v) => (v === "." ? "所有檔案" : v || "（無對象）") },
+};
+const auditPresets = [
+  ["登入失敗", { result: ["failed"], action: ["session"] }],
+  ["刪除和覆蓋", { action: ["file.delete", "file.overwrite"] }],
+  ["AI 的操作", { via: ["mcp"] }],
+  ["帳號變更", { action: ["account"] }],
+  ["所有失敗", { result: ["failed"] }],
+];
+
+// from and to are only used by the range "custom", in milliseconds.
+const noFilter = () => ({ range: "168", from: null, to: null, text: "", sort: "time", order: "desc", only: {}, not: {} });
+let audit = noFilter();
+let auditHistory = [];   // earlier filters, to go back to
+let auditOrigin = "";    // the event whose surroundings are shown
+let auditLast = null;    // the last row shown
+let auditPaging = null;  // the query to continue
 let auditRequest = 0;
 let auditTimer;
 
-function auditRow(e) {
-  const action = el("td", { textContent: actions[e.action] || e.action });
-  if (e.count) action.append(" ×" + e.count.toLocaleString());
-  if (e.error) action.append(el("small", { className: "failed", textContent: "失敗" }));
-  const target = el("td", { textContent: e.target === "." ? "所有檔案" : e.target || "" });
-  if (e.to) target.append(" → " + e.to);
-  if (e.error) target.append(el("small", { className: "failed", textContent: reason(e.error) }));
-  const user = el("td", {}, e.user ? el("button", {
-    type: "button", textContent: e.user, title: "只看 " + e.user,
-    onclick: () => { $("audit-user").value = e.user; loadAudit(); },
-  }) : "–", el("small", { textContent: [vias[e.via] || e.via, e.ip].filter(Boolean).join("・") }));
-  return el("tr", {}, el("td", { textContent: auditTime.format(new Date(e.time)) }), user, action, target);
+const auditStamp = new Intl.DateTimeFormat("zh-TW", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23" });
+const auditDay = new Intl.DateTimeFormat("zh-TW", { month: "numeric", day: "numeric" });
+const auditMinute = new Intl.DateTimeFormat("zh-TW", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
+const auditFull = new Intl.DateTimeFormat("zh-TW", { dateStyle: "full", timeStyle: "medium", hourCycle: "h23" });
+
+// Changes the filter and shows the result. The one before can be returned to.
+function setAudit(change, origin = "") {
+  auditHistory.push([audit, auditOrigin]);
+  auditHistory = auditHistory.slice(-50);
+  audit = { ...audit, ...change };
+  auditOrigin = origin;
+  loadAudit();
 }
 
-const kindGroups = { session: "登入", file: "檔案", account: "帳號管理", backup: "備份" };
-$("audit-kind").append(...Object.entries(kindGroups).map(([id, label]) => el("optgroup", { label },
-  el("option", { value: id, textContent: "所有" + label + "動作" }),
-  ...Object.entries(actions).filter(([a]) => a.startsWith(id + ".")).map(([value, textContent]) => el("option", { value, textContent })))));
-$("audit-via").append(...Object.entries(vias).map(([value, textContent]) => el("option", { value, textContent })));
+// Returns only and not with the value wanted ("only"), refused ("not") or
+// neither ("").
+function choose(field, value, how) {
+  const result = {};
+  for (const list of ["only", "not"]) {
+    // A group of actions and the actions in it exclude each other.
+    const rest = (audit[list][field] || []).filter((v) => v !== value &&
+      !(field === "action" && (v.startsWith(value + ".") || (value.startsWith(v + ".") && how === list))));
+    result[list] = { ...audit[list], [field]: list === how ? [...rest, value] : rest };
+  }
+  return result;
+}
 
-// The chosen time range as [from, to] for the server; "" = open.
-function auditRange() {
-  const range = $("audit-range").value;
-  const iso = (id, add) => ($(id).value ? new Date(Date.parse($(id).value) + add).toISOString() : "");
-  if (range === "custom") return [iso("audit-from", 0), iso("audit-to", 60000)]; // including the last minute
-  return [range ? new Date(Date.now() - range * 3600000).toISOString() : "", ""];
+function auditParams() {
+  const params = new URLSearchParams({ text: audit.text, sort: audit.sort, order: audit.order, zone: -new Date().getTimezoneOffset() });
+  let { from, to } = audit;
+  if (audit.range !== "custom") {
+    from = audit.range ? Date.now() - audit.range * 3600000 : null;
+    to = null;
+  }
+  if (from !== null) params.set("from", new Date(from).toISOString());
+  if (to !== null) params.set("to", new Date(to).toISOString());
+  for (const field of Object.keys(auditFields)) {
+    (audit.only[field] || []).forEach((v) => params.append(field, v));
+    (audit.not[field] || []).forEach((v) => params.append("not." + field, v));
+  }
+  return params;
 }
 
 async function loadAudit(more = false) {
   clearTimeout(auditTimer);
   const request = ++auditRequest;
-  if (!more) {
-    const [from, to] = auditRange();
-    const [sort, order] = $("audit-sort").value.split(" ");
-    $("audit-custom").hidden = $("audit-range").value !== "custom";
-    document.querySelectorAll("#audit th").forEach((th) => {
-      if (th.firstElementChild.dataset.sort === sort) th.setAttribute("aria-sort", order === "asc" ? "ascending" : "descending");
-      else th.removeAttribute("aria-sort");
-    });
-    auditQuery = {
-      from, to, sort, order, kind: $("audit-kind").value, user: $("audit-user").value.trim(), via: $("audit-via").value,
-      text: $("audit-text").value.trim(), failed: $("audit-failed").checked ? "1" : "",
-    };
-  }
-  const query = new URLSearchParams(auditQuery);
+  let params;
   if (more) {
-    query.set("after", auditLast.time);
-    query.set("afterValue", auditLast[auditQuery.sort] || "");
+    params = new URLSearchParams(auditPaging);
+    params.set("after", auditLast.time);
+    params.set("afterValue", auditLast[audit.sort] || "");
+  } else {
+    params = auditPaging = auditParams();
+    renderAuditForm();
   }
   let data;
   try {
-    data = await (await api("GET", "audit?" + query)).json();
+    data = await (await api("GET", "audit?" + params)).json();
   } catch (e) {
-    if (request === auditRequest) $("audit-status").textContent = e.message;
+    if (request === auditRequest) $("audit-total").textContent = e.message;
     return;
   }
   if (request !== auditRequest) return; // the filter has changed
   if (!more) {
     $("audit-rows").replaceChildren();
     $("audit-scroll").scrollTop = 0;
+    renderFacets(data.facets || {});
+    renderChart(data.chart);
+    const failed = (data.chart?.failed || []).reduce((a, b) => a + b, 0);
+    $("audit-total").textContent = data.total.toLocaleString() + " 筆" + (failed ? "，其中 " + failed.toLocaleString() + " 筆失敗" : "");
+    renderEmpty(data.total === 0);
   }
   $("audit-rows").append(...data.events.map(auditRow));
   if (data.events.length) auditLast = data.events.at(-1);
   $("audit-more").hidden = !data.more;
-  const n = $("audit-rows").children.length;
-  $("audit-status").textContent = n ? "顯示 " + n.toLocaleString() + " 筆" + (data.more ? "，還有更多" : "") : "沒有符合的紀錄";
+  if (!more && auditOrigin) $("audit-rows").querySelector(".origin")?.scrollIntoView({ block: "center" });
 }
 
-$("open-audit").onclick = async () => {
+// --- audit log: filters ---
+
+const localInput = (ms) => (ms === null ? "" : new Date(ms - new Date(ms).getTimezoneOffset() * 60000).toISOString().slice(0, 19));
+
+function renderAuditForm() {
+  if ($("audit-text") !== document.activeElement) $("audit-text").value = audit.text;
+  $("audit-range").value = audit.range;
+  $("audit-custom").hidden = audit.range !== "custom";
+  $("audit-from").value = localInput(audit.from);
+  $("audit-to").value = localInput(audit.to);
+  $("audit-back").hidden = !auditHistory.length;
+  document.querySelectorAll("#audit th").forEach((th) => {
+    if (th.firstElementChild.dataset.sort === audit.sort) th.setAttribute("aria-sort", audit.order === "asc" ? "ascending" : "descending");
+    else th.removeAttribute("aria-sort");
+  });
+
+  const chips = [];
+  for (const [field, { label, show }] of Object.entries(auditFields)) {
+    for (const [list, word] of [["only", "："], ["not", "不是："]]) {
+      for (const value of audit[list][field] || []) {
+        const chip = el("button", { className: "chip " + list, title: "移除這個條件", onclick: () => setAudit(choose(field, value, "")) },
+          el("span", { textContent: label + word + show(value) }), icon("close", "line"));
+        chips.push(chip);
+      }
+    }
+  }
+  $("audit-filter").textContent = chips.length ? "篩選（" + chips.length + "）" : "篩選";
+  if (chips.length) {
+    chips.push(el("button", { textContent: "全部清除", onclick: () => setAudit({ only: {}, not: {} }) }));
+  } else {
+    chips.push(el("span", { textContent: "常用：" }), ...auditPresets.map(([name, only]) =>
+      el("button", { textContent: name, onclick: () => setAudit({ only }) })));
+  }
+  $("audit-chips").replaceChildren(...chips);
+}
+
+const auditExpanded = new Set(); // fields that show all values
+
+function renderFacets(facets) {
+  const focused = document.activeElement?.dataset?.facet;
+  const top = $("audit-facets").scrollTop;
+  const nodes = [];
+  for (const [field, { label, show }] of Object.entries(auditFields)) {
+    if (field === "target") continue;
+    const only = audit.only[field] || [];
+    const not = audit.not[field] || [];
+    let rows = (facets[field] || []).map((f) => ({ ...f }));
+    // Keep what is chosen in view, even if nothing has that value now.
+    for (const value of [...only, ...not]) {
+      if (!rows.some((r) => r.value === value) && !kindGroups[value]) rows.push({ value, count: 0 });
+    }
+    if (field === "action") {
+      rows = Object.keys(kindGroups).flatMap((group) => {
+        const members = rows.filter((r) => r.value.startsWith(group + "."));
+        const chosen = [...only, ...not].includes(group);
+        if (!chosen && members.length < 2) return members; // the group would say the same
+        return [{ value: group, count: members.reduce((n, r) => n + r.count, 0) }, ...members.map((r) => ({ ...r, group }))];
+      });
+    } else if (field === "result") {
+      rows.sort((a, b) => (a.value === "ok" ? -1 : b.value === "ok" ? 1 : 0)); // do not swap places
+    } else if (rows.length > 6 && !auditExpanded.has(field)) {
+      const hidden = rows.length - 5;
+      rows = rows.filter((r, i) => i < 5 || only.includes(r.value) || not.includes(r.value));
+      rows.more = hidden;
+    }
+    if (!rows.length) continue;
+    const list = el("ul", {}, ...rows.map(({ value, count, group }) => {
+      const inGroup = group && only.includes(group);
+      const excluded = not.includes(value) || (group && not.includes(group));
+      const box = el("input", { type: "checkbox", checked: !excluded && (only.includes(value) || Boolean(inGroup)) });
+      box.dataset.facet = field + ":" + value;
+      box.onchange = () => setAudit(choose(field, value,
+        box.checked ? (inGroup ? "" : "only") : inGroup ? "not" : ""));
+      const name = el("label", { title: show(value) }, box);
+      if (field === "result") name.append(el("i", { className: "key " + value }));
+      name.append(el("span", { textContent: show(value) }), el("b", { textContent: count.toLocaleString() }));
+      const exclude = el("button", {
+        type: "button", textContent: excluded ? "取消" : "排除",
+        onclick: () => setAudit(choose(field, group && not.includes(group) ? group : value, excluded ? "" : "not")),
+      });
+      exclude.setAttribute("aria-label", exclude.textContent + " " + show(value));
+      return el("li", { className: (group ? "sub" : "") + (excluded ? " excluded" : "") }, name, exclude);
+    }));
+    if (rows.more) {
+      list.append(el("li", {}, el("span", {}, el("button", {
+        type: "button", className: "link", textContent: "顯示全部", onclick: () => { auditExpanded.add(field); renderFacets(facets); },
+      }))));
+    }
+    nodes.push(el("h3", { textContent: label }), list);
+  }
+  $("audit-facets").replaceChildren(...nodes);
+  $("audit-facets").scrollTop = top;
+  if (focused) [...$("audit-facets").querySelectorAll("input")].find((n) => n.dataset.facet === focused)?.focus();
+}
+
+// --- audit log: chart ---
+
+let auditChart = null;
+
+function renderChart(chart) {
+  auditChart = chart || null;
+  $("audit-chart").hidden = $("audit-axis").hidden = !chart;
+  $("audit-readout").textContent = "";
+  if (!chart) return;
+  const highest = Math.max(1, ...chart.ok.map((n, i) => n + chart.failed[i]));
+  const bar = (n, className) => {
+    const node = el("span", { className });
+    node.style.height = Math.max(3, n / highest * 62) + "px";
+    return node;
+  };
+  $("audit-chart").replaceChildren(...chart.ok.map((n, i) => el("i", {},
+    ...(n ? [bar(n, "")] : []), ...(chart.failed[i] ? [bar(chart.failed[i], "failed")] : []))));
+  const at = (i) => chart.start + i * chart.step;
+  const format = chart.step >= 86400000 ? auditDay : auditMinute;
+  const n = chart.ok.length;
+  $("audit-axis").replaceChildren(...[0, .25, .5, .75].filter((p) => p === 0 || n >= 8)
+    .map((p) => el("span", { textContent: format.format(at(Math.floor(n * p))) })), el("span", { textContent: format.format(at(n)) }));
+  chartReadout();
+}
+
+const barTime = (i) => (auditChart.step < 60000 ? auditStamp : auditMinute).format(auditChart.start + i * auditChart.step);
+
+function chartReadout(first, last = first) {
+  if (first === undefined) {
+    $("audit-readout").textContent = "拖曳或點選長條，只看那段時間";
+    return;
+  }
+  const sum = (list) => list.slice(first, last + 1).reduce((a, b) => a + b, 0);
+  const failed = sum(auditChart.failed);
+  $("audit-readout").textContent = barTime(first) + " 到 " + barTime(last + 1) + "：" +
+    (sum(auditChart.ok) + failed).toLocaleString() + " 筆，" + failed.toLocaleString() + " 筆失敗";
+}
+
+let chartDrag = null; // the bar where a selection starts
+const barAt = (e) => {
+  const box = $("audit-chart").getBoundingClientRect();
+  const n = auditChart.ok.length;
+  return Math.max(0, Math.min(n - 1, Math.floor((e.clientX - box.left) / box.width * n)));
+};
+$("audit-chart").onpointerdown = (e) => {
+  if (e.button !== 0 || !auditChart) return;
+  chartDrag = barAt(e);
+  $("audit-chart").setPointerCapture(e.pointerId);
+  $("audit-chart").onpointermove(e);
+};
+$("audit-chart").onpointermove = (e) => {
+  if (!auditChart) return;
+  const i = barAt(e);
+  const [first, last] = chartDrag === null ? [i, i] : [Math.min(chartDrag, i), Math.max(chartDrag, i)];
+  [...$("audit-chart").children].forEach((node, k) => node.classList.toggle("picked", chartDrag !== null && k >= first && k <= last));
+  chartReadout(first, last);
+};
+$("audit-chart").onpointerup = (e) => {
+  if (chartDrag === null) return;
+  const i = barAt(e);
+  const [first, last] = [Math.min(chartDrag, i), Math.max(chartDrag, i)];
+  chartDrag = null;
+  setAudit({ range: "custom", from: auditChart.start + first * auditChart.step, to: auditChart.start + (last + 1) * auditChart.step }, auditOrigin);
+};
+$("audit-chart").onpointercancel = () => {
+  chartDrag = null;
+  $("audit-chart").querySelectorAll(".picked").forEach((n) => n.classList.remove("picked"));
+};
+$("audit-chart").onpointerleave = () => { if (chartDrag === null && auditChart) chartReadout(); };
+
+// --- audit log: events ---
+
+function auditRow(e) {
+  const time = el("button", { type: "button", textContent: auditStamp.format(new Date(e.time)) });
+  time.setAttribute("aria-expanded", "false");
+  const text = (e.target ? auditFields.target.show(e.target) : "") + (e.to ? " → " + e.to : "");
+  const target = el("td", { title: text }); // the reason first, as long paths are cut off
+  if (e.error) target.append(el("span", { className: "failed", textContent: reason(e.error) }));
+  target.append(text);
+  const row = el("tr", { className: "event" + (e.error ? " bad" : "") + (e.time === auditOrigin ? " origin" : "") },
+    el("td", {}, time),
+    el("td", { textContent: e.user || "–", title: e.user || "" }),
+    el("td", { textContent: auditFields.action.show(e.action) + (e.count ? " ×" + e.count.toLocaleString() : "") }),
+    target,
+    el("td", {}, vias[e.via] || e.via, el("span", { className: "from", textContent: e.ip || "" })));
+  row.onclick = () => {
+    if (String(getSelection())) return; // text was being marked
+    const open = row.classList.toggle("open");
+    time.setAttribute("aria-expanded", open);
+    if (open) row.after(auditDetail(e));
+    else row.nextElementSibling.remove();
+  };
+  return row;
+}
+
+function auditDetail(e) {
+  const list = el("dl");
+  const add = (label, text, field, value, only = "只看這個", not = "排除") => list.append(el("dt", { textContent: label }), el("dd", {},
+    el("span", { textContent: text }), ...(field ? [
+      el("button", { type: "button", className: "link", textContent: only, onclick: () => setAudit(choose(field, value, "only")) }),
+      el("button", { type: "button", className: "link", textContent: not, onclick: () => setAudit(choose(field, value, "not")) }),
+    ] : [])));
+  add("時間", auditFull.format(new Date(e.time)));
+  add("結果", e.error ? "失敗：" + reason(e.error) : "成功", "result", e.error ? "failed" : "ok");
+  if (e.count) add("次數", e.count.toLocaleString() + " 次，合併成一筆");
+  add("動作", auditFields.action.show(e.action), "action", e.action);
+  if (e.target) add(e.to ? "原本的位置" : "對象", auditFields.target.show(e.target), "target", e.target);
+  if (e.to) add("新的位置", e.to, "target", e.to);
+  if (e.user) add("帳號", e.user, "user", e.user);
+  add("來源", vias[e.via] || e.via, "via", e.via);
+  if (e.ip) add("IP", e.ip, "ip", e.ip);
+
+  const at = Date.parse(e.time);
+  const buttons = el("div", { className: "actions" }, el("button", {
+    type: "button", textContent: "看前後 5 分鐘的所有紀錄",
+    onclick: () => setAudit({ ...noFilter(), range: "custom", from: at - 300000, to: at + 300000 }, e.time),
+  }));
+  const file = e.to || e.target;
+  if (file && e.action.startsWith("file.")) {
+    buttons.append(el("button", {
+      type: "button", textContent: "看這個檔案的所有紀錄", onclick: () => setAudit({ ...noFilter(), range: "", only: { target: [file] } }, e.time),
+    }));
+  }
+  return el("tr", { className: "detail" }, el("td", { colSpan: 5 }, list, buttons));
+}
+
+function renderEmpty(empty) {
+  $("audit-empty").hidden = !empty;
+  if (!empty) return;
+  const wider = audit.range !== "";
+  $("audit-empty").replaceChildren(el("div", { textContent: wider ? "這段時間沒有符合的紀錄" : "沒有符合的紀錄" }),
+    ...(wider ? [el("button", { type: "button", textContent: "改看全部時間", onclick: () => setAudit({ range: "" }) })] : []));
+}
+
+$("open-audit").onclick = () => {
   $("audit").showModal(); // with the filters used last
   loadAudit();
-  try {
-    const list = await (await api("GET", "accounts")).json();
-    $("audit-users").replaceChildren(...["admin", ...list.map((a) => a.name)].map((value) => el("option", { value })));
-  } catch { /* only suggestions */ }
 };
 $("audit-form").onsubmit = (e) => { e.preventDefault(); loadAudit(); };
-$("audit-form").oninput = (e) => {
-  const typed = e.target.matches("input:not([type=checkbox])");
+const searchAudit = () => {
   clearTimeout(auditTimer);
-  if (typed) auditTimer = setTimeout(loadAudit, 300);
-  else loadAudit();
+  auditTimer = setTimeout(() => {
+    const text = $("audit-text").value.trim();
+    if (text === audit.text) return;
+    if (audit.text && text) { // still typing: one step to go back, not one for each letter
+      audit = { ...audit, text };
+      loadAudit();
+    } else {
+      setAudit({ text });
+    }
+  }, 300);
 };
-$("audit-clear").onclick = () => { $("audit-form").reset(); loadAudit(); };
+$("audit-text").oninput = (e) => { if (!e.isComposing) searchAudit(); };
+$("audit-text").addEventListener("compositionend", searchAudit);
+$("audit-range").onchange = () => {
+  const range = $("audit-range").value;
+  // Start from what is shown now.
+  const shownRange = auditChart && { from: auditChart.start, to: auditChart.start + auditChart.ok.length * auditChart.step };
+  setAudit(range === "custom" ? { range, ...shownRange } : { range });
+};
+$("audit-from").onchange = $("audit-to").onchange = () => {
+  const ms = (id) => ($(id).value ? Date.parse($(id).value) : null);
+  setAudit({ from: ms("audit-from"), to: ms("audit-to") });
+};
+$("audit-back").onclick = () => {
+  [audit, auditOrigin] = auditHistory.pop();
+  loadAudit();
+};
+$("audit-filter").onclick = () => {
+  $("audit-filter").setAttribute("aria-expanded", $("audit").classList.toggle("filtering"));
+};
 document.querySelectorAll("#audit th button").forEach((b) => {
   b.onclick = () => {
-    const [sort, order] = $("audit-sort").value.split(" ");
-    const first = b.dataset.sort === "time" ? "desc" : "asc";
-    $("audit-sort").value = b.dataset.sort + " " + (sort !== b.dataset.sort ? first : order === "asc" ? "desc" : "asc");
+    const sort = b.dataset.sort;
+    const order = sort !== audit.sort ? (sort === "time" ? "desc" : "asc") : audit.order === "asc" ? "desc" : "asc";
+    audit = { ...audit, sort, order };
     loadAudit();
   };
 });
 $("audit-more").onclick = () => loadAudit(true);
+$("audit-refresh").onclick = () => loadAudit();
 $("audit-close").onclick = () => $("audit").close();
 
 // --- toolbar ---
