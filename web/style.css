@@ -149,9 +149,10 @@ dialog input:not([type=radio], [type=checkbox]) { width: 100%; }
 #account-list li { display: flex; flex-wrap: wrap; gap: .5rem .75rem; align-items: center; padding: .7rem 0; border-top: 1px solid var(--line); }
 #account-list svg { color: var(--accent); }
 #account-list .about { flex: 1 1 10rem; min-width: 0; overflow-wrap: anywhere; }
-#account-list .actions { display: flex; align-items: center; gap: .25rem; }
-#account-list select { padding: .25rem .4rem; }
-#account-list button { padding: .25rem .5rem; border: 0; }
+/* Fixed widths, so that the columns line up whatever the buttons say. */
+#account-list .actions { display: grid; grid-template-columns: 4.25rem 5.75rem auto; align-items: center; gap: .25rem; }
+#account-list select { width: 100%; padding: .25rem .4rem; }
+#account-list button { padding: .25rem .5rem; border: 0; text-align: left; }
 #accounts small { display: block; color: var(--muted); font-weight: 400; }
 #account-form, #reset-form { display: grid; gap: 1.1rem; }
 #account-form label, #reset-form label, legend { font-weight: 600; }
@@ -291,7 +292,7 @@ legend { margin-bottom: .35rem; padding: 0; }
 }
 @media (max-width: 32rem) {
   .choices { grid-template-columns: minmax(0, 1fr); }
-  #account-list .actions { flex-basis: 100%; padding-left: 2rem; }
+  #account-list .actions { flex-basis: 100%; padding-left: calc(1.25em + .75rem); }
 }
 @media (max-width: 46rem) {
   #app, #app.no-sidebar { grid-template-columns: minmax(0, 1fr); }
