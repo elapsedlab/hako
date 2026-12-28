@@ -31,7 +31,36 @@ const tmpPrefix = ".hako-"
 // symlinks reach anything outside it.
 type store struct {
 	root     *os.Root
+	top      bool // root is the top folder, not one in it
 	readOnly bool
+
+	current    *current
+	generation int // of the files when root was opened
+}
+
+// hides reports whether p is where replaced files are kept.
+func (st *store) hides(p string) bool { return st.top && isRestoreDir(p) }
+
+// path is clean for a path that is about to be used.
+func (st *store) path(p string) (string, error) {
+	if p = clean(p); st.hides(p) {
+		return p, fs.ErrNotExist
+	}
+	return p, nil
+}
+
+// change does something to the files, unless they were replaced since the
+// request began: it would end up in the files that were put aside.
+func (st *store) change(do func() error) error {
+	st.current.RLock()
+	defer st.current.RUnlock()
+	if st.current.broken {
+		return errHalf
+	}
+	if st.current.generation != st.generation {
+		return errRestored
+	}
+	return do()
 }
 
 // clean turns user input into a path relative to the root ("." = root).
@@ -50,7 +79,10 @@ type entry struct {
 }
 
 func (st *store) list(p string) ([]entry, error) {
-	p = clean(p)
+	p, err := st.path(p)
+	if err != nil {
+		return nil, err
+	}
 	info, err := st.root.Stat(p)
 	if err != nil {
 		return nil, err
@@ -69,6 +101,9 @@ func (st *store) list(p string) ([]entry, error) {
 	}
 	entries := make([]entry, 0, len(items))
 	for _, it := range items {
+		if p == "." && st.hides(it.Name()) {
+			continue
+		}
 		entries = append(entries, st.entry(path.Join(p, it.Name()), it.Name()))
 	}
 	return entries, nil
@@ -132,7 +167,10 @@ func (st *store) hasFolder(p string) bool {
 // everything below it. The names it returns are paths relative to p. more
 // reports that there were matches beyond limit.
 func (st *store) search(ctx context.Context, p, query string, limit int) (found []entry, more bool, err error) {
-	top := clean(p)
+	top, err := st.path(p)
+	if err != nil {
+		return nil, false, err
+	}
 	query = strings.ToLower(query)
 	found = []entry{}
 	err = fs.WalkDir(st.root.FS(), top, func(p string, d fs.DirEntry, err error) error {
@@ -144,6 +182,9 @@ func (st *store) search(ctx context.Context, p, query string, limit int) (found 
 				return err
 			}
 			return nil // unreadable or just deleted
+		}
+		if st.hides(p) {
+			return skip(d)
 		}
 		if p == top || !strings.Contains(strings.ToLower(path.Base(p)), query) {
 			return nil
@@ -163,7 +204,10 @@ func (st *store) search(ctx context.Context, p, query string, limit int) (found 
 }
 
 func (st *store) open(p string) (*os.File, fs.FileInfo, error) {
-	p = clean(p)
+	p, err := st.path(p)
+	if err != nil {
+		return nil, nil, err
+	}
 	info, err := st.root.Stat(p)
 	if err != nil {
 		return nil, nil, err
@@ -182,7 +226,11 @@ func (st *store) write(p string, src io.Reader, overwrite bool) error {
 	if st.readOnly {
 		return errRO
 	}
-	if p = clean(p); p == "." {
+	p, err := st.path(p)
+	if err != nil {
+		return err
+	}
+	if p == "." {
 		return errIsRoot
 	}
 	tmp := path.Join(path.Dir(p), tmpPrefix+rand.Text())
@@ -198,6 +246,11 @@ func (st *store) write(p string, src io.Reader, overwrite bool) error {
 	if err != nil {
 		return err
 	}
+	return st.change(func() error { return st.place(tmp, p, overwrite) })
+}
+
+// place gives an uploaded file its final name.
+func (st *store) place(tmp, p string, overwrite bool) error {
 	if overwrite {
 		if old, err := st.root.Stat(p); err == nil {
 			if err := st.root.Chmod(tmp, old.Mode().Perm()); err != nil {
@@ -207,7 +260,7 @@ func (st *store) write(p string, src io.Reader, overwrite bool) error {
 		return st.root.Rename(tmp, p)
 	}
 	// Link fails atomically if p exists, but some filesystems lack it.
-	if err = st.root.Link(tmp, p); err == nil || errors.Is(err, fs.ErrExist) {
+	if err := st.root.Link(tmp, p); err == nil || errors.Is(err, fs.ErrExist) {
 		return err
 	}
 	return st.renameNew(tmp, p)
@@ -228,32 +281,48 @@ func (st *store) mkdir(p string) error {
 	if st.readOnly {
 		return errRO
 	}
-	return st.root.Mkdir(clean(p), 0o755)
+	p, err := st.path(p)
+	if err != nil {
+		return err
+	}
+	return st.change(func() error { return st.root.Mkdir(p, 0o755) })
 }
 
 func (st *store) move(from, to string) error {
 	if st.readOnly {
 		return errRO
 	}
-	from, to = clean(from), clean(to)
+	from, err := st.path(from)
+	if err != nil {
+		return err
+	}
+	if to, err = st.path(to); err != nil {
+		return err
+	}
 	if from == "." || to == "." {
 		return errIsRoot
 	}
 	if strings.HasPrefix(to, from+"/") {
 		return errBadMove
 	}
-	return st.renameNew(from, to)
+	return st.change(func() error { return st.renameNew(from, to) })
 }
 
 func (st *store) remove(p string) error {
 	if st.readOnly {
 		return errRO
 	}
-	if p = clean(p); p == "." {
-		return errIsRoot
-	}
-	if _, err := st.root.Lstat(p); err != nil {
+	p, err := st.path(p)
+	if err != nil {
 		return err
 	}
-	return st.root.RemoveAll(p)
+	if p == "." {
+		return errIsRoot
+	}
+	return st.change(func() error {
+		if _, err := st.root.Lstat(p); err != nil {
+			return err
+		}
+		return st.root.RemoveAll(p)
+	})
 }

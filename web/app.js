@@ -24,7 +24,7 @@ let touch = false;
 
 const errors = {
   400: "內容不正確", 403: "沒有權限", 404: "找不到檔案或資料夾", 409: "同名的項目已存在",
-  429: "嘗試次數過多，請稍後再試",
+  423: "正在備份或還原，或檔案剛被還原，請重新整理後再試", 429: "嘗試次數過多，請稍後再試",
 };
 
 function el(tag, props = {}, ...children) {
@@ -1095,13 +1095,21 @@ const reasons = {
   "permission denied": "沒有權限", "not found": "找不到檔案或資料夾", "already exists": "同名的項目已存在",
   "read-only account": "帳號是唯讀", "operation failed": "操作失敗", "more failures": "短時間內次數過多，合併成一筆",
   "wrong account or password": "帳號或密碼錯誤", "wrong token": "token 無效", "password too short": "密碼太短",
-  "invalid account name": "帳號名稱不正確", "interrupted": "備份途中 hako 被中斷",
+  "invalid account name": "帳號名稱不正確", "interrupted": "途中 hako 被中斷",
   "cannot move a folder into itself": "不能移到自己裡面", "not allowed on the top folder": "不能對最上層這樣做",
   "not a regular file": "不是一般檔案", "upload cancelled or cut off": "上傳取消或中斷",
   "the backup folder must not be inside HAKO_ROOT": "備份資料夾不能放在 HAKO_DATA 裡面",
+  "wrong passphrase": "密語不對。這份備份可能是用以前的密語建立的，請在還原時填入當時的密語",
+  "not enough space in the data folder": "資料所在的硬碟空間不足。還原時新舊兩份會同時存在",
+  "a folder at the top is a mount of its own and cannot be replaced": "最上層有另外掛載的資料夾，無法替換",
+  "the files were restored from a backup in the meantime": "途中檔案被還原了",
+  "a backup or restore is already running": "有備份或還原正在進行",
+  "damaged end of backup": "備份檔已損壞", "unexpected EOF": "備份檔不完整", "not a hako backup": "這不是 hako 的備份",
 };
 function reason(text) {
   if (reasons[text]) return reasons[text];
+  if (text.includes("could not be undone completely")) return "還原失敗，而且沒有完全恢復。檔案都還在，請重新啟動 hako，它會自動恢復";
+  if (text.includes("failed to decrypt")) return "備份檔已損壞或不完整";
   if (text.includes("no space left")) return "備份位置的空間不足";
   if (text.includes("permission denied")) return "沒有權限（" + text + "）";
   if (text.includes("no such file")) return "找不到備份資料夾（" + text + "）";
@@ -1110,6 +1118,7 @@ function reason(text) {
 
 async function loadBackup() {
   const b = await (await api("GET", "backup")).json();
+  showRestore(b);
   const failed = b.automatic && !b.running && b.last.error !== "";
   $("backup-alert").hidden = !failed;
   const box = $("auto-backup");
@@ -1129,6 +1138,140 @@ async function loadBackup() {
   return b;
 }
 
+// --- restore ---
+
+let restoreTimer;
+let restoreRunning = false; // as last seen, to notice the end
+let restoreAsk = null;      // what the open question is about: { url, body }
+let restoreState = "";      // to draw only what changed, so that the focus stays
+
+const stamp = (t) => auditFull.format(Date.parse(t)).replace(/:\d\d$/, "");
+
+function showRestore(b) {
+  const { job, kept, backup, read, size } = b.restore;
+  const running = !!job && job.finished.startsWith("0001");
+  const ended = restoreRunning && !running;
+  restoreRunning = running;
+  clearTimeout(restoreTimer);
+  if ($("backup").open && (running || b.busy)) restoreTimer = setTimeout(() => loadBackup().catch(() => {}), 1000);
+
+  $("restore").hidden = !b.automatic && !kept && !running;
+  $("restore-job").hidden = !running;
+  if (running) {
+    const unpacked = job.action === "restore" && size > 0 && read >= size;
+    $("restore-text").textContent = job.action === "discard" ? "正在刪除…" : job.action === "undo" || unpacked ? "正在換上檔案…"
+      : "正在解開並檢查備份，這段時間可以照常使用 hako。關掉這個視窗也會繼續。";
+    if (job.action === "restore" && size > 0 && !unpacked) $("restore-progress").value = read / size;
+    else $("restore-progress").removeAttribute("value");
+  }
+  const failed = !!job && !running && job.error !== "";
+  $("restore-error").hidden = !failed;
+  if (failed) {
+    const half = job.error.includes("could not be undone completely");
+    $("restore-error").textContent = half ? reason(job.error) + "。"
+      : { restore: "上次還原失敗，檔案和帳號都沒有變動：", undo: "上次換回失敗，檔案和帳號都沒有變動：", discard: "上次刪除失敗：" }[job.action] + reason(job.error) + "。";
+  }
+  if (running) closeRestoreQuestion();
+
+  const state = JSON.stringify([running, b.busy, kept, backup, b.backups, readOnly, !!restoreAsk]);
+  if (state !== restoreState) {
+    restoreState = state;
+    $("restore-kept").hidden = !kept || running || !!restoreAsk;
+    $("restore-choose").hidden = !!kept || running || !!restoreAsk;
+    if (kept) drawKept(kept, backup, b.backups);
+    else drawBackups(b);
+  }
+  if (ended) {
+    if (!failed) toast({ restore: "已還原", undo: "已換回", discard: "已刪除" }[job.action]);
+    load();
+    loadStorage();
+    if ($("backup").open) $("restore-title").focus();
+  }
+}
+
+const versionName = (backup, backups) => stamp(backups?.find((x) => x.name === backup)?.time || nameTime(backup)) + " 的備份";
+// The time in the name of a backup, which may have been deleted since.
+function nameTime(name) {
+  const m = name.match(/(\d{4})(\d\d)(\d\d)-(\d\d)(\d\d)(\d\d)/);
+  return m ? `${m[1]}-${m[2]}-${m[3]}T${m[4]}:${m[5]}:${m[6]}` : new Date().toISOString();
+}
+
+function drawKept(kept, backup, backups) {
+  const undone = !!kept.backup;
+  $("kept-text").replaceChildren(...(undone
+    ? ["已經換回還原前的檔案。從 ", el("strong", { textContent: versionName(kept.backup, backups) }), " 還原的那一版還保留著，會佔用空間。要還原其他備份，請先刪除它。"]
+    : ["現在使用的是 ", el("strong", { textContent: versionName(backup, backups) }), "。" + stamp(kept.replaced) +
+      " 還原前的檔案和帳號還保留著，會佔用空間。要還原其他備份，請先換回還原前，或刪除保留的那一份。"]));
+  $("restore-undo").textContent = undone ? "再換成還原的版本" : "換回還原前";
+  $("restore-undo").className = undone ? "" : "primary";
+  $("restore-discard").textContent = undone ? "刪除還原的版本" : "刪除還原前的檔案";
+  $("restore-undo").disabled = $("restore-discard").disabled = readOnly;
+  $("restore-undo").onclick = () => askRestore("backup/undo", null,
+    undone ? "再換成還原的版本？" : "換回還原前的檔案和帳號？",
+    ["現在的檔案會保留下來，還可以再換回來。", "帳號和密碼也會一起換，有些人可能要重新登入。"], "換回");
+  $("restore-discard").onclick = () => askRestore("backup/discard", null,
+    undone ? "刪除還原的版本？" : "永久刪除還原前的檔案？",
+    [undone ? "正在使用的檔案不受影響。" : "正在使用的檔案不受影響，但之後無法再換回還原前。",
+      ...(undone ? ["在還原的版本裡新增或修改過的檔案也會一起刪除。"] : ["備份之後才新增或修改的檔案，也只存在這一份裡。"])], "永久刪除");
+}
+
+function drawBackups(b) {
+  const list = b.backups || [];
+  $("restore-list").replaceChildren(...list.map((x) => {
+    const button = el("button", { textContent: "還原", disabled: b.busy || readOnly });
+    button.setAttribute("aria-label", "還原 " + stamp(x.time) + " 的備份");
+    button.onclick = () => askRestore("backup/restore", { name: x.name }, "還原到 " + stamp(x.time) + "？", [
+      "所有檔案和帳號會換成當時的樣子，包括密碼、token 和權限。",
+      "現在的檔案和帳號會完整保留，隨時可以換回來。",
+      "備份檔會先檢查過才換上；失敗的話，什麼都不會變。",
+      "資料所在的硬碟需要再放得下一份完整的檔案。",
+    ], "還原");
+    return el("li", {}, el("span", { textContent: stamp(x.time) }), el("small", { textContent: formatSize(x.size) }), button);
+  }));
+  if (!list.length) $("restore-list").append(el("li", { textContent: "還沒有自動備份。" }));
+}
+
+function askRestore(url, body, title, points, yes) {
+  restoreAsk = { url, body };
+  $("confirm-text").replaceChildren(el("strong", { textContent: title }));
+  $("confirm-points").replaceChildren(...points.map((textContent) => el("li", { textContent })));
+  $("restore-pass-row").hidden = !body;
+  $("restore-passphrase").value = "";
+  $("confirm-yes").textContent = yes;
+  $("restore-kept").hidden = $("restore-choose").hidden = $("restore-error").hidden = true;
+  $("restore-confirm").hidden = false;
+  $("confirm-no").focus();
+}
+
+function closeRestoreQuestion() {
+  restoreAsk = null;
+  restoreState = "";
+  $("restore-confirm").hidden = true;
+  $("restore-confirm").reset();
+}
+
+$("confirm-no").onclick = () => {
+  closeRestoreQuestion();
+  loadBackup().catch((e) => backupStatus(e.message));
+  $("restore-title").focus();
+};
+$("restore-confirm").onsubmit = async (e) => {
+  e.preventDefault();
+  if (!restoreAsk) return;
+  const { url, body } = restoreAsk;
+  const passphrase = $("restore-passphrase").value;
+  closeRestoreQuestion();
+  backupStatus("");
+  try {
+    await api("POST", url, body && { ...body, passphrase });
+    restoreRunning = true; // it may be over before the first look
+    await loadBackup();
+  } catch (err) {
+    backupStatus(err.message);
+    loadBackup().catch(() => {});
+  }
+};
+
 $("open-backup").onclick = async () => {
   backupStatus("");
   $("backup").showModal();
@@ -1139,7 +1282,15 @@ $("open-backup").onclick = async () => {
   }
 };
 $("backup-close").onclick = () => $("backup").close();
-$("backup").onclose = () => $("backup-form").reset();
+$("backup").oncancel = (e) => { // Esc closes the question first
+  if (!restoreAsk) return;
+  e.preventDefault();
+  $("confirm-no").click();
+};
+$("backup").onclose = () => {
+  $("backup-form").reset();
+  closeRestoreQuestion();
+};
 $("backup-form").onsubmit = async (e) => {
   e.preventDefault();
   if ($("passphrase").value !== $("passphrase2").value) return backupStatus("兩次輸入的密語不同");
@@ -1163,6 +1314,7 @@ const actions = {
   "account.create": "新增帳號", "account.readonly": "改為唯讀", "account.writable": "改為可寫",
   "account.reset": "重設密碼或 token", "account.delete": "刪除帳號",
   "backup.download": "下載備份", "backup.auto": "自動備份", "backup.backup": "指令備份", "backup.restore": "還原備份",
+  "backup.undo": "換回還原前後的檔案", "backup.discard": "刪除保留的檔案",
 };
 const vias = { web: "網頁", api: "API", mcp: "MCP", command: "指令", system: "系統" };
 const results = { ok: "成功", failed: "失敗" };

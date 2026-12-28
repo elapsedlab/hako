@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime/debug"
 	"strings"
 	"time"
@@ -66,6 +67,9 @@ func writeBackup(w io.Writer, root *os.Root, list []account, passphrase string) 
 		return err
 	}
 	err = fs.WalkDir(root.FS(), ".", func(p string, d fs.DirEntry, err error) error {
+		if err == nil && isRestoreDir(p) {
+			return skip(d) // files that were replaced
+		}
 		if err == nil && p != "." && !isUpload(d) {
 			err = addToBackup(tw, root, p)
 		}
@@ -80,6 +84,14 @@ func writeBackup(w io.Writer, root *os.Root, list []account, passphrase string) 
 	// The last bytes written authenticate the whole file: a backup that was
 	// cut short does not decrypt.
 	return errors.Join(tw.Close(), gz.Close(), enc.Close())
+}
+
+// skip leaves out what d is, with all that is in it, while walking.
+func skip(d fs.DirEntry) error {
+	if d.IsDir() {
+		return fs.SkipDir
+	}
+	return nil
 }
 
 // isUpload reports whether d is the temporary file of a running upload.
@@ -143,21 +155,33 @@ func restoreBackup(r io.Reader, root *os.Root, acc *accounts, passphrase string)
 	} else if len(items) > 0 || len(acc.all()) > 0 {
 		return 0, errors.New("restoring needs an empty data folder and no accounts; choose a new HAKO_DATA and HAKO_CONFIG")
 	}
+	files, list, err := unpackBackup(r, root, passphrase)
+	if err != nil {
+		return files, err
+	}
+	acc.mu.Lock()
+	defer acc.mu.Unlock()
+	return files, acc.save(list)
+}
+
+// unpackBackup unpacks the files into an empty folder and returns the
+// accounts. Without an error, the backup was complete and unchanged.
+func unpackBackup(r io.Reader, root *os.Root, passphrase string) (files int, list []account, err error) {
 	id, err := age.NewScryptIdentity(passphrase)
 	if err != nil {
-		return 0, err
+		return 0, nil, err
 	}
 	dec, err := age.Decrypt(r, id)
 	if noMatch := new(age.NoIdentityMatchError); errors.As(err, &noMatch) {
-		return 0, errors.New("wrong passphrase")
+		return 0, nil, errors.New("wrong passphrase")
 	} else if err != nil {
-		return 0, err
+		return 0, nil, err
 	}
+	debug.FreeOSMemory() // as in writeBackup
 	gz, err := gzip.NewReader(dec)
 	if err != nil {
-		return 0, err
+		return 0, nil, err
 	}
-	var list []account
 	var dirs []*tar.Header
 	found := false
 	tr := tar.NewReader(gz)
@@ -166,11 +190,11 @@ func restoreBackup(r io.Reader, root *os.Root, acc *accounts, passphrase string)
 		if err == io.EOF {
 			break
 		} else if err != nil {
-			return files, err
+			return files, nil, err
 		}
 		if h.Name == backupConfig {
 			if err := json.NewDecoder(tr).Decode(&list); err != nil {
-				return files, err
+				return files, nil, err
 			}
 			found = true
 			continue
@@ -178,49 +202,47 @@ func restoreBackup(r io.Reader, root *os.Root, acc *accounts, passphrase string)
 		name, ok := strings.CutPrefix(h.Name, backupData)
 		name = strings.TrimSuffix(name, "/")
 		if !ok || !filepath.IsLocal(name) {
-			return files, fmt.Errorf("unexpected entry %q", h.Name)
+			return files, nil, fmt.Errorf("unexpected entry %q", h.Name)
 		}
 		switch h.Typeflag {
 		case tar.TypeDir:
 			// The real mode comes last: it may forbid writing.
 			if err := root.MkdirAll(name, 0o700); err != nil {
-				return files, err
+				return files, nil, err
 			}
 			h.Name = name
 			dirs = append(dirs, h)
 		case tar.TypeSymlink:
 			if err := root.Symlink(h.Linkname, name); err != nil {
-				return files, err
+				return files, nil, err
 			}
 		case tar.TypeReg:
 			if err := restoreFile(root, name, h, tr); err != nil {
-				return files, err
+				return files, nil, err
 			}
 			files++
 		default:
-			return files, fmt.Errorf("unexpected type of entry %q", h.Name)
+			return files, nil, fmt.Errorf("unexpected type of entry %q", h.Name)
 		}
 	}
 	// Read to the very end, which verifies the checksums.
 	if _, err := io.Copy(io.Discard, gz); err != nil {
-		return files, err
+		return files, nil, err
 	}
 	if n, err := io.Copy(io.Discard, dec); err != nil || n > 0 {
-		return files, errors.Join(errors.New("damaged end of backup"), err)
+		return files, nil, errors.Join(errors.New("damaged end of backup"), err)
 	}
 	if !found {
-		return files, errors.New("not a hako backup")
+		return files, nil, errors.New("not a hako backup")
 	}
 	for i := len(dirs) - 1; i >= 0; i-- { // children before parents
 		h := dirs[i]
 		if err := errors.Join(root.Chtimes(h.Name, h.ModTime, h.ModTime),
 			root.Chmod(h.Name, h.FileInfo().Mode().Perm())); err != nil {
-			return files, err
+			return files, nil, err
 		}
 	}
-	acc.mu.Lock()
-	defer acc.mu.Unlock()
-	return files, acc.save(list)
+	return files, list, nil
 }
 
 func restoreFile(root *os.Root, name string, h *tar.Header, src io.Reader) error {
@@ -246,6 +268,10 @@ func (s *server) backup(w http.ResponseWriter, r *http.Request, a *access) {
 		return
 	}
 	defer s.backupMu.Unlock()
+	if err := s.restorer.usable(); err != nil {
+		fail(w, err)
+		return
+	}
 	log.Printf("%s started a backup", a.Name)
 	h := w.Header()
 	h.Set("Content-Type", "application/octet-stream")
@@ -260,8 +286,8 @@ func (s *server) backup(w http.ResponseWriter, r *http.Request, a *access) {
 }
 
 // command runs "hako backup" and "hako restore".
-func command(name string, root *os.Root, acc *accounts, log *audit) error {
-	err := runCommand(name, root, acc)
+func command(name string, root *os.Root, acc *accounts, state string, log *audit) error {
+	err := runCommand(name, root, acc, state)
 	if name == "backup" || name == "restore" {
 		e := event{Via: "command", Action: "backup." + name}
 		if err != nil {
@@ -272,7 +298,7 @@ func command(name string, root *os.Root, acc *accounts, log *audit) error {
 	return err
 }
 
-func runCommand(name string, root *os.Root, acc *accounts) error {
+func runCommand(name string, root *os.Root, acc *accounts, state string) error {
 	passphrase := os.Getenv("HAKO_BACKUP_PASSPHRASE")
 	if len(passphrase) < minPassphrase {
 		return fmt.Errorf("set HAKO_BACKUP_PASSPHRASE to at least %d characters", minPassphrase)
@@ -282,7 +308,21 @@ func runCommand(name string, root *os.Root, acc *accounts) error {
 		if fi, err := os.Stdout.Stat(); err == nil && fi.Mode()&fs.ModeCharDevice != 0 {
 			return errors.New("redirect the output to a file")
 		}
-		return writeBackup(os.Stdout, root, acc.all(), passphrase)
+		// The server may be restoring a backup at the same time.
+		file := filepath.Join(state, "restore.json")
+		before, err := readRestoreState(file)
+		if err != nil {
+			return err
+		} else if before.Swap != nil {
+			return errBusy
+		}
+		if err := writeBackup(os.Stdout, root, acc.all(), passphrase); err != nil {
+			return err
+		}
+		if after, err := readRestoreState(file); err != nil || !reflect.DeepEqual(before, after) {
+			return errors.Join(errRestored, err)
+		}
+		return nil
 	case "restore":
 		files, err := restoreBackup(os.Stdin, root, acc, passphrase)
 		if err != nil {

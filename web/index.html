@@ -179,6 +179,32 @@
   <h2 id="backup-title">加密備份</h2>
   <h3>自動備份</h3>
   <dl id="auto-backup"></dl>
+  <section id="restore" aria-labelledby="restore-title" hidden>
+    <h3 id="restore-title" tabindex="-1">還原到某個時間</h3>
+    <div id="restore-job" hidden>
+      <p id="restore-text" role="status"></p>
+      <progress id="restore-progress" aria-label="還原進度"></progress>
+    </div>
+    <p id="restore-error" class="failed" role="alert" hidden></p>
+    <div id="restore-kept" hidden>
+      <p id="kept-text"></p>
+      <div class="actions"><button id="restore-undo" class="primary"></button><button id="restore-discard"></button></div>
+    </div>
+    <div id="restore-choose" hidden>
+      <p>選一份備份，把所有檔案和帳號換成當時的樣子。</p>
+      <ul id="restore-list"></ul>
+    </div>
+    <form id="restore-confirm" hidden>
+      <p id="confirm-text"></p>
+      <ul id="confirm-points"></ul>
+      <div id="restore-pass-row">
+        <label for="restore-passphrase">備份當時的密語（選填）</label>
+        <input id="restore-passphrase" type="password" aria-describedby="restore-pass-hint" autocomplete="off">
+        <small id="restore-pass-hint">換過密語才需要填。留空就用目前設定的。</small>
+      </div>
+      <div class="actions"><button id="confirm-yes" class="primary"></button><button id="confirm-no" type="button">取消</button></div>
+    </form>
+  </section>
   <h3>手動備份</h3>
   <p>下載一個加密檔案，包含所有檔案和帳號。需要用密語才能還原，<strong>忘記密語就無法解開</strong>。</p>
   <form id="backup-form" action="api/backup" method="post">

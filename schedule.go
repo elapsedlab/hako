@@ -216,6 +216,9 @@ func (s *server) backupToDir(at time.Time) (name string, size int64, err error) 
 	if err := s.findBackupDir(); err != nil {
 		return "", 0, err
 	}
+	if err := s.restorer.usable(); err != nil {
+		return "", 0, err
+	}
 	partial := filepath.Join(c.dir, autoPartial)
 	f, err := os.OpenFile(partial, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
 	if err != nil {
@@ -289,17 +292,32 @@ func (s *server) backupStatus(w http.ResponseWriter, _ *http.Request, _ *access)
 		s.backupMu.Unlock()
 	}
 	if c == nil {
-		writeJSON(w, map[string]any{"automatic": false, "busy": busy})
+		writeJSON(w, map[string]any{"automatic": false, "busy": busy, "restore": s.restorer.status()})
 		return
 	}
 	files, err := c.files()
 	if err != nil {
 		log.Printf("listing backups: %v", err)
 	}
+	type view struct {
+		Name string    `json:"name"`
+		Time time.Time `json:"time"`
+		Size int64     `json:"size"`
+	}
+	backups := []view{} // newest first
+	for _, d := range slices.Backward(files) {
+		at := strings.TrimSuffix(strings.TrimPrefix(d.Name(), autoPrefix), autoSuffix)
+		t, _ := time.ParseInLocation(autoTime, at, time.Local)
+		if info, err := d.Info(); err == nil {
+			backups = append(backups, view{d.Name(), t, info.Size()})
+		}
+	}
+	restore := s.restorer.status()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	writeJSON(w, map[string]any{
 		"automatic": true, "busy": busy, "running": c.running, "last": c.last,
 		"next": c.next(time.Now().Round(0)), "keep": c.keep, "files": len(files), "folderOK": err == nil,
+		"backups": backups, "restore": restore,
 	})
 }

@@ -70,6 +70,7 @@ type server struct {
 	backupMu sync.Mutex
 	schedule *schedule // nil = no automatic backups
 	audit    *audit
+	restorer *restorer
 }
 
 // newServer keeps the audit log in the folder state.
@@ -82,6 +83,7 @@ func newServer(root *os.Root, acc *accounts, state string) *server {
 		sessions: map[[32]byte]session{},
 		usages:   map[string]usage{},
 		audit:    newAudit(state),
+		restorer: newRestorer(root, acc, state),
 	}
 }
 
@@ -131,13 +133,16 @@ func (s *server) handler() http.Handler {
 	}))
 
 	mux.HandleFunc("GET /api/accounts", s.auth(adminOnly(s.accountList)))
-	mux.HandleFunc("POST /api/accounts", s.auth(adminOnly(s.accountCreate)))
-	mux.HandleFunc("PATCH /api/accounts", s.auth(adminOnly(s.accountUpdate)))
-	mux.HandleFunc("DELETE /api/accounts", s.auth(adminOnly(s.accountDelete)))
-	mux.HandleFunc("POST /api/accounts/reset", s.auth(adminOnly(s.accountReset)))
+	mux.HandleFunc("POST /api/accounts", s.auth(adminOnly(settled(s.accountCreate))))
+	mux.HandleFunc("PATCH /api/accounts", s.auth(adminOnly(settled(s.accountUpdate))))
+	mux.HandleFunc("DELETE /api/accounts", s.auth(adminOnly(settled(s.accountDelete))))
+	mux.HandleFunc("POST /api/accounts/reset", s.auth(adminOnly(settled(s.accountReset))))
 
 	mux.HandleFunc("GET /api/backup", s.auth(adminOnly(s.backupStatus)))
 	mux.HandleFunc("POST /api/backup", s.auth(adminOnly(s.backup)))
+	mux.HandleFunc("POST /api/backup/restore", s.auth(adminOnly(s.backupRestore)))
+	mux.HandleFunc("POST /api/backup/undo", s.auth(adminOnly(s.backupUndo)))
+	mux.HandleFunc("POST /api/backup/discard", s.auth(adminOnly(s.backupDiscard)))
 	mux.HandleFunc("GET /api/audit", s.auth(adminOnly(s.auditList)))
 
 	mux.HandleFunc("POST /mcp", s.auth(s.mcp))
@@ -184,6 +189,8 @@ func status(err error) int {
 		return http.StatusNotFound
 	case errors.Is(err, fs.ErrExist), errors.Is(err, errDuplicate):
 		return http.StatusConflict
+	case errors.Is(err, errRestored), errors.Is(err, errBusy), errors.Is(err, errKept), errors.Is(err, errHalf):
+		return http.StatusLocked
 	case errors.Is(err, fs.ErrPermission), errors.Is(err, errRO),
 		strings.Contains(err.Error(), "escapes from parent"): // os.Root has no exported error
 		return http.StatusForbidden
@@ -207,7 +214,7 @@ func message(err error) string {
 
 func publicMessage(err error) string {
 	switch status(err) {
-	case http.StatusBadRequest:
+	case http.StatusBadRequest, http.StatusLocked:
 		return err.Error()
 	case http.StatusNotFound:
 		return "not found"
@@ -329,7 +336,17 @@ func (s *server) identify(r *http.Request) (account, bool) {
 
 func (s *server) auth(next handler) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		// The account, its folder and the generation must belong together.
+		current := &s.restorer.current
+		current.RLock()
 		acc, ok := s.identify(r)
+		var root *os.Root
+		var err error
+		if ok {
+			root, err = s.root.OpenRoot(clean(acc.Home))
+		}
+		generation := current.generation
+		current.RUnlock()
 		if !ok {
 			if r.Header.Get("Authorization") != "" {
 				via := "api"
@@ -342,7 +359,6 @@ func (s *server) auth(next handler) http.HandlerFunc {
 			http.Error(w, "login required", http.StatusUnauthorized)
 			return
 		}
-		root, err := s.root.OpenRoot(clean(acc.Home))
 		if err != nil {
 			log.Printf("folder of account %s: %v", acc.Name, err)
 			http.Error(w, "the folder of this account is not available", http.StatusForbidden)
@@ -353,7 +369,8 @@ func (s *server) auth(next handler) http.HandlerFunc {
 		next(w, r, &access{
 			account: acc,
 			admin:   acc.Name == adminName,
-			store:   &store{root: root, readOnly: acc.ReadOnly || s.readOnly},
+			store: &store{root: root, top: clean(acc.Home) == ".", readOnly: acc.ReadOnly || s.readOnly,
+				current: current, generation: generation},
 		})
 	}
 }
@@ -365,6 +382,15 @@ func adminOnly(next handler) handler {
 			return
 		}
 		next(w, r, a)
+	}
+}
+
+// settled keeps a restore from replacing the accounts while they are changed.
+func settled(next handler) handler {
+	return func(w http.ResponseWriter, r *http.Request, a *access) {
+		if err := a.store.change(func() error { next(w, r, a); return nil }); err != nil {
+			fail(w, err)
+		}
 	}
 }
 
@@ -481,6 +507,10 @@ func (s *server) accountCreate(w http.ResponseWriter, r *http.Request, a *access
 		return
 	}
 	home := clean(in.Home)
+	if isRestoreDir(home) {
+		fail(w, fs.ErrPermission)
+		return
+	}
 	if err := s.root.MkdirAll(home, 0o755); err != nil {
 		fail(w, err)
 		return
