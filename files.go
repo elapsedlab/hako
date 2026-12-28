@@ -87,6 +87,47 @@ func (st *store) entry(p, name string) entry {
 	return e
 }
 
+type folder struct {
+	Name   string `json:"name"`
+	Parent bool   `json:"parent"` // has folders in it
+}
+
+// folders lists the folders in p, for a tree that is opened level by level.
+func (st *store) folders(p string) ([]folder, error) {
+	entries, err := st.list(p)
+	if err != nil {
+		return nil, err
+	}
+	folders := []folder{}
+	for _, e := range entries {
+		if e.Dir {
+			folders = append(folders, folder{e.Name, st.hasFolder(path.Join(clean(p), e.Name))})
+		}
+	}
+	return folders, nil
+}
+
+// hasFolder reports whether there is a folder in p. One that cannot be read
+// has none to show.
+func (st *store) hasFolder(p string) bool {
+	d, err := st.root.Open(p)
+	if err != nil {
+		return false
+	}
+	defer d.Close()
+	for {
+		items, err := d.ReadDir(256)
+		for _, it := range items {
+			if it.IsDir() || it.Type()&fs.ModeSymlink != 0 && st.entry(path.Join(p, it.Name()), "").Dir {
+				return true
+			}
+		}
+		if err != nil {
+			return false
+		}
+	}
+}
+
 // search finds what has query in its name, ignoring case, in the folder p and
 // everything below it. The names it returns are paths relative to p. more
 // reports that there were matches beyond limit.
