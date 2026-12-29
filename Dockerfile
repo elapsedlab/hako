@@ -1,8 +1,10 @@
 FROM golang:1.27-alpine AS build
 WORKDIR /src
 COPY go.mod go.sum *.go ./
+COPY vendor ./vendor
 COPY web ./web
-RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /hako .
+# The modules are in vendor/, so the build needs no network.
+RUN CGO_ENABLED=0 go build -mod=vendor -trimpath -ldflags="-s -w" -o /hako .
 
 FROM scratch
 COPY --from=build /hako /hako

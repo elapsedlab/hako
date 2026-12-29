@@ -197,3 +197,5 @@ age -d hako.tar.gz.age | tar xz
 go test ./...
 HAKO_ROOT=/some/dir go run .
 ```
+
+第三方套件放在 `vendor/`，所以 Docker 建置不需要連網。升級或新增套件後，執行 `go mod vendor` 並一起提交。

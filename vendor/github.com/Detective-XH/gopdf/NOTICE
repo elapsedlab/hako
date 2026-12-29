@@ -1,0 +1,91 @@
+GoPDF — third-party attributions
+================================
+
+GoPDF is distributed under the terms in LICENSE. In addition, it includes
+data generated from the third-party source listed below.
+
+----------------------------------------------------------------------
+Adobe-Japan1 CID -> Unicode mapping data
+----------------------------------------------------------------------
+
+The generated file `cidunicode_japan1.go` (the `adobeJapan1CIDToUnicode`
+table used to decode Identity-H/V Adobe-Japan1 CIDFonts that lack a
+/ToUnicode CMap) is derived from the Adobe-Japan1-7 character collection's
+`cid2code.txt`, distributed by Adobe in the adobe-type-tools/cmap-resources
+repository. Only the CID, UniJIS-UCS2 and UniJIS-UTF32 columns are used; no
+Adobe source code is incorporated.
+
+  Source:  https://github.com/adobe-type-tools/cmap-resources
+  File:    Adobe-Japan1-7/cid2code.txt
+  Commit:  f5cf3bca7fdfeaceb77aa82847e974f2306c20b4 (2023-11-15)
+  SHA-256: 5c4bc3adfecc348e67c36c8572d247b1ab3b42f281c6aedddf82bcf1db847a00
+
+Licensed under the BSD 3-Clause License:
+
+Copyright 1990-2023 Adobe. All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are
+met:
+
+Redistributions of source code must retain the above copyright notice,
+this list of conditions and the following disclaimer.
+
+Redistributions in binary form must reproduce the above copyright
+notice, this list of conditions and the following disclaimer in the
+documentation and/or other materials provided with the distribution.
+
+Neither the name of Adobe nor the names of its contributors may be
+used to endorse or promote products derived from this software without
+specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+"AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+----------------------------------------------------------------------
+KrutiDev 010 legacy-font -> Unicode mapping data (SIL wsresources)
+----------------------------------------------------------------------
+
+The Kruti Dev 010 byte->Unicode transducer in `legacy_krutidev010.go`
+(the byte-class definitions and the Pass 0-6 mapping/reorder rules) is a
+pure-Go port of the TECkit mapping `KrutiDev010.map` distributed by SIL
+International in the silnrsi/wsresources repository. Only the character-
+equivalence DATA (byte codes, Unicode code points, and the documented
+reorder passes) is ported; no TECkit source code or runtime is included,
+and ZERO_WIDTH_JOINER/NON_JOINER are intentionally omitted for searchable
+text. The font binaries themselves are NOT included or required.
+
+  Source:  https://github.com/silnrsi/wsresources
+  File:    scripts/Deva/legacy/kruti-dev-010/mappings/KrutiDev010.map
+
+Licensed under the MIT License:
+
+Copyright (c) 2006 SIL International.
+
+Permission is hereby granted, free of charge, to any person obtaining a
+copy of this software and associated documentation files (the
+"Software"), to deal in the Software without restriction, including
+without limitation the rights to use, copy, modify, merge, publish,
+distribute, sublicense, and/or sell copies of the Software, and to
+permit persons to whom the Software is furnished to do so, subject to
+the following conditions:
+
+The above copyright notice and this permission notice shall be included
+in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS
+OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
+IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
+TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
+SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
